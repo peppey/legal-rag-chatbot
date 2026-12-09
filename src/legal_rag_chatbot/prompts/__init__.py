@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 
 PROMPTS_DIR = Path(__file__).parent
-DEFAULT_VERSION = "v2"
+DEFAULT_VERSION = "v3"
 VERSION = os.environ.get("PROMPT_VERSION", DEFAULT_VERSION)
 
 

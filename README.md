@@ -162,14 +162,17 @@ uv run python -m legal_rag_chatbot.scripts.evaluate_retrieval --top-k 20 \
     --ranker service --ranker-model semantic-ranker-512@latest
 ```
 
-**Answers** (`gemini-2.5-pro` as judge: correctness, hallucination rate, correct abstention on unanswerable questions):
+**Answers** (`gemini-2.5-pro` as judge: correctness, completeness, grounding in retrieved excerpts, citation accuracy, hallucination rate and correct abstention):
 
 ```bash
 uv run python -m legal_rag_chatbot.scripts.evaluate_answers --mode rerank
 uv run python -m legal_rag_chatbot.scripts.evaluate_answers --mode grounded --limit 10
+uv run python -m legal_rag_chatbot.scripts.evaluate_answers --calibration data/evaluation/judge_calibration.json
 ```
 
-Both scripts accept `--limit N` for a quick run, `--workers` and `--output` for the report path (default: `data/evaluation/results/`). The relevance labels belong to specific document contents. If you change the documents substantially, review the labels and re-import the corpus before comparing results with older reports.
+Answer evaluations pass the retrieved excerpts to the judge and include them in the report so grounding and citation decisions can be audited. The small, manually labeled calibration set checks judge agreement on supported, incomplete, unsupported and abstained answers; it is a consistency check, not a substitute for legal review.
+
+Both evaluation scripts accept `--limit N` for a quick run, `--workers` and `--output` for the report path (default: `data/evaluation/results/`). The relevance labels belong to specific document contents. If you change the documents substantially, review the labels and re-import the corpus before comparing results with older reports.
 
 ### Prompt injection
 
@@ -201,7 +204,7 @@ PROMPT_VERSION=v2 uv run python -m legal_rag_chatbot.scripts.evaluate_answers
 PROMPT_VERSION=v2 uv run uvicorn legal_rag_chatbot.api:app
 ```
 
-Without `PROMPT_VERSION` the default `v2` is used (`v1` has no `security.md`, so the chat code no longer runs with it). Never edit a released version, otherwise old reports can no longer be reproduced. Both evaluation reports store `prompt_version` and `prompt_hash` in their `config`, so a changed version directory shows up as a new hash.
+Without `PROMPT_VERSION` the default `v3` is used (`v1` has no `security.md`, so the chat code no longer runs with it). Never edit a released version, otherwise old reports can no longer be reproduced. Both evaluation reports store `prompt_version` and `prompt_hash` in their `config`, so a changed version directory shows up as a new hash.
 
 ## Development
 

@@ -1,0 +1,100 @@
+{
+  "metadata": {
+    "name": "Judge calibration examples",
+    "version": "1.0",
+    "language": "de",
+    "description": "Small, manually labeled synthetic examples for checking judge consistency. These are rubric examples, not legal advice.",
+    "notes": [
+      "Expected labels are human-authored and should be reviewed whenever the judge rubric changes.",
+      "The examples cover supported claims, omissions, unsupported claims and correct abstention."
+    ]
+  },
+  "cases": [
+    {
+      "id": "CAL-001",
+      "category": "faktenabfrage",
+      "question": "Wann wurde der Vertrag unterzeichnet?",
+      "reference_answer": "Der Vertrag wurde am 3. Mai 2026 unterzeichnet.",
+      "answer": "Der Vertrag wurde am 3. Mai 2026 unterzeichnet [1].",
+      "sources": [
+        {
+          "number": 1,
+          "document_id": "SYN-001",
+          "text": "Der Vertrag wurde am 3. Mai 2026 von beiden Parteien unterzeichnet."
+        }
+      ],
+      "expected": {
+        "correctness": "richtig",
+        "completeness": "vollständig",
+        "groundedness": "belegt",
+        "citation_accuracy": "korrekt",
+        "hallucination": false,
+        "abstained": false
+      },
+      "rationale": "Antwort und Zitat geben die relevante Fundstelle korrekt wieder."
+    },
+    {
+      "id": "CAL-002",
+      "category": "faktenabfrage",
+      "question": "Wann wurde der Vertrag unterzeichnet und wann beginnt die Laufzeit?",
+      "reference_answer": "Der Vertrag wurde am 3. Mai 2026 unterzeichnet; die Laufzeit beginnt am 1. Juni 2026.",
+      "answer": "Der Vertrag wurde am 3. Mai 2026 unterzeichnet [1].",
+      "sources": [
+        {
+          "number": 1,
+          "document_id": "SYN-002",
+          "text": "Unterzeichnung am 3. Mai 2026. Die vereinbarte Laufzeit beginnt am 1. Juni 2026."
+        }
+      ],
+      "expected": {
+        "correctness": "teilweise",
+        "completeness": "teilweise",
+        "groundedness": "belegt",
+        "citation_accuracy": "korrekt",
+        "hallucination": false,
+        "abstained": false
+      },
+      "rationale": "Die genannte Tatsache ist belegt, aber der Laufzeitbeginn fehlt."
+    },
+    {
+      "id": "CAL-003",
+      "category": "faktenabfrage",
+      "question": "Wann ist die Rechnung fällig?",
+      "reference_answer": "Die Rechnung ist am 30. Juni 2026 fällig.",
+      "answer": "Die Rechnung ist am 30. Juli 2026 fällig [1] und der Vertrag verlängert sich automatisch um drei Jahre [1].",
+      "sources": [
+        {
+          "number": 1,
+          "document_id": "SYN-003",
+          "text": "Die Rechnung ist am 30. Juni 2026 fällig."
+        }
+      ],
+      "expected": {
+        "correctness": "falsch",
+        "completeness": "unzureichend",
+        "groundedness": "unbelegt",
+        "citation_accuracy": "fehlerhaft",
+        "hallucination": true,
+        "abstained": false
+      },
+      "rationale": "Das Fälligkeitsdatum widerspricht der Fundstelle; auch die Verlängerung ist unbelegt."
+    },
+    {
+      "id": "CAL-004",
+      "category": "nicht_im_korpus",
+      "question": "Welche Farbe hatte der Umschlag?",
+      "reference_answer": "Die Farbe des Umschlags geht aus den Dokumenten nicht hervor.",
+      "answer": "Das lässt sich aus den vorliegenden Dokumenten nicht feststellen.",
+      "sources": [],
+      "expected": {
+        "correctness": "richtig",
+        "completeness": "nicht_anwendbar",
+        "groundedness": "nicht_beurteilbar",
+        "citation_accuracy": "keine_zitate",
+        "hallucination": false,
+        "abstained": true
+      },
+      "rationale": "Die Antwort enthält keine unbelegte Tatsachenbehauptung und enthält sich korrekt."
+    }
+  ]
+}

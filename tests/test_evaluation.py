@@ -1,7 +1,9 @@
 import math
+from types import SimpleNamespace
 
-from legal_rag_chatbot.evaluation import metrics
+from legal_rag_chatbot.evaluation import answer_eval, metrics
 from legal_rag_chatbot.evaluation.retrieval_eval import map_chunk_to_document
+from legal_rag_chatbot.llm.chat import Answer, Source
 
 RELEVANCE = {"A": 3, "B": 2, "C": 1}
 
@@ -41,3 +43,82 @@ def test_map_chunk_by_header_and_content() -> None:
     )
     assert map_chunk_to_document("zweiter  langer\ntext", corpus) == "CASE-1-02"
     assert map_chunk_to_document("unbekannt", corpus) is None
+
+
+def test_judge_receives_source_excerpts_and_returns_added_dimensions() -> None:
+    judgement = answer_eval.Judgement(
+        reasoning="Die Aussage wird von Quelle 1 gestützt.",
+        correctness="richtig",
+        completeness="vollständig",
+        groundedness="belegt",
+        citation_accuracy="korrekt",
+        hallucination=False,
+        abstained=False,
+    )
+    prompts: list[str] = []
+    client = SimpleNamespace(
+        models=SimpleNamespace(
+            generate_content=lambda **kwargs: (
+                prompts.append(kwargs["contents"])
+                or SimpleNamespace(parsed=judgement)
+            )
+        )
+    )
+
+    result = answer_eval.judge(
+        client,
+        {
+            "question": "Wann wurde der Vertrag unterzeichnet?",
+            "reference_answer": "Am 3. Mai.",
+            "category": "faktenabfrage",
+        },
+        Answer(
+            text="Am 3. Mai [1].",
+            sources=[
+                Source(
+                    number=1,
+                    document_id="SYN-001",
+                    source_uri=None,
+                    text="Unterzeichnung am 3. Mai.",
+                )
+            ],
+        ),
+    )
+
+    assert result is judgement
+    assert "[1] SYN-001\nUnterzeichnung am 3. Mai." in prompts[0]
+    assert "citation_accuracy" in prompts[0]
+
+
+def test_calibration_summary_reports_field_and_case_agreement() -> None:
+    summary = answer_eval.calibration_summary(
+        [
+            {"matches": {"correctness": True, "groundedness": True}},
+            {"matches": {"correctness": True, "groundedness": False}},
+        ]
+    )
+
+    assert summary == {
+        "n": 2,
+        "agreement": {"correctness": 1.0, "groundedness": 0.5},
+        "fully_matched_cases": 0.5,
+    }
+
+
+def test_aggregate_includes_grounding_and_citation_distributions() -> None:
+    summary = answer_eval.aggregate(
+        [
+            {
+                "correctness": "richtig",
+                "hallucination": False,
+                "abstained": False,
+                "completeness": "vollständig",
+                "groundedness": "belegt",
+                "citation_accuracy": "korrekt",
+            }
+        ]
+    )
+
+    assert summary["completeness"]["vollständig"] == 1.0
+    assert summary["groundedness"]["belegt"] == 1.0
+    assert summary["citation_accuracy"]["korrekt"] == 1.0
