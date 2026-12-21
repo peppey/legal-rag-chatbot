@@ -4,7 +4,7 @@ applyTo: "src/**/*.py"
 
 # Python im Legal RAG Chatbot
 
-- Unterstützte Mindestversion ist Python 3.10; CI und Docker verwenden Python 3.12. Bewahre die Kompatibilität mit Python 3.10.
+- Unterstützte Mindestversion ist Python 3.10; CI testet Python 3.10 und 3.15, Docker verwendet Python 3.15. Bewahre die Kompatibilität mit Python 3.10.
 - Das Projekt verwendet `uv`, Ruff und pytest. Ruff prüft derzeit `E4`, `E7`, `E9`, `F` und `I`; richte Imports und Formatierung danach aus.
 - Folge den vorhandenen Typisierungsmustern. Nutze passende `dataclass`, Pydantic-Modelle und Enums statt unnötiger `Any`-Werte oder ungesicherter Casts.
 - Für Berechtigungen `Access`, `access_for_roles` und die zentrale Rollenrichtlinie verwenden. `SYSTEM_ACCESS` ist ausschließlich für interne Skripte und Evaluationen bestimmt, nie für Request-basierte Zugriffe.

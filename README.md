@@ -42,7 +42,7 @@ The corpus is synthetic. Every person, company and case is fictional.
 
 ## Setup
 
-Requirements: [uv](https://docs.astral.sh/uv/) and Python 3.10 or newer (CI and Docker use 3.12). A Google Cloud project with the Vertex AI and Cloud Storage APIs enabled.
+Requirements: [uv](https://docs.astral.sh/uv/) and Python 3.10 or newer. CI tests Python 3.10 and 3.15, and Docker uses Python 3.15. A Google Cloud project with the Vertex AI and Cloud Storage APIs enabled.
 
 ```bash
 uv sync
