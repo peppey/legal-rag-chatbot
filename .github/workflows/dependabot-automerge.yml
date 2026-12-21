@@ -1,0 +1,189 @@
+name: Dependabot auto-merge
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  merge-patch:
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Read Dependabot update metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check update type and changed files
+        id: policy
+        uses: actions/github-script@v7
+        env:
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+        with:
+          script: |
+            const allowedFiles = new Set([
+              "pyproject.toml",
+              "uv.lock",
+              "frontend/package.json",
+              "frontend/package-lock.json",
+              "Dockerfile",
+            ]);
+            const isWorkflowDependency = (path) =>
+              /^\.github\/workflows\/[^/]+\.(yml|yaml)$/.test(path);
+
+            const { owner, repo } = context.repo;
+            const pullNumber = context.payload.pull_request.number;
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: pullNumber,
+              per_page: 100,
+            });
+            const unexpectedFiles = files
+              .map((file) => file.filename)
+              .filter((path) => !allowedFiles.has(path) && !isWorkflowDependency(path));
+            const isPatch = process.env.UPDATE_TYPE === "version-update:semver-patch";
+            const eligible = isPatch && files.length > 0 && unexpectedFiles.length === 0;
+
+            core.setOutput("eligible", eligible ? "true" : "false");
+            if (!eligible) {
+              const reasons = [];
+              if (!isPatch) reasons.push(`Update type is ${process.env.UPDATE_TYPE || "unknown"}, not a patch.`);
+              if (unexpectedFiles.length > 0) reasons.push(`Unexpected changed files: ${unexpectedFiles.join(", ")}.`);
+              if (files.length === 0) reasons.push("The PR contains no changed files.");
+              await core.summary
+                .addHeading("Dependabot PR left open")
+                .addList(reasons)
+                .write();
+            }
+
+      - name: Wait for CI and security checks
+        id: checks
+        if: steps.policy.outputs.eligible == 'true'
+        uses: actions/github-script@v7
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PULL_NUMBER: ${{ github.event.pull_request.number }}
+        with:
+          script: |
+            const requiredWorkflows = ["CI", "Security"];
+            const deadline = Date.now() + 35 * 60 * 1000;
+            const { owner, repo } = context.repo;
+            const pullNumber = Number(process.env.PULL_NUMBER);
+
+            while (Date.now() < deadline) {
+              const response = await github.rest.actions.listWorkflowRunsForRepo({
+                owner,
+                repo,
+                branch: process.env.HEAD_REF,
+                per_page: 100,
+              });
+              const runs = response.data.workflow_runs.filter(
+                (run) =>
+                  run.event === "pull_request" &&
+                  run.head_branch === process.env.HEAD_REF &&
+                  (run.head_sha === process.env.HEAD_SHA ||
+                    run.pull_requests?.some(
+                      (pull) => pull.number === pullNumber && pull.head?.sha === process.env.HEAD_SHA,
+                    )),
+              );
+              const latestRuns = new Map();
+              for (const run of runs) {
+                if (!requiredWorkflows.includes(run.name)) continue;
+                const current = latestRuns.get(run.name);
+                if (
+                  !current ||
+                  run.run_attempt > current.run_attempt ||
+                  (run.run_attempt === current.run_attempt &&
+                    new Date(run.updated_at) > new Date(current.updated_at))
+                ) {
+                  latestRuns.set(run.name, run);
+                }
+              }
+
+              const failed = requiredWorkflows
+                .map((name) => latestRuns.get(name))
+                .filter((run) => run && run.status === "completed" && run.conclusion !== "success");
+              if (failed.length > 0) {
+                core.setOutput("passed", "false");
+                await core.summary
+                  .addHeading("Dependabot PR left open")
+                  .addList(failed.map((run) => `${run.name} finished with ${run.conclusion}.`))
+                  .write();
+                return;
+              }
+
+              const allPassed = requiredWorkflows.every(
+                (name) => latestRuns.get(name)?.status === "completed" &&
+                  latestRuns.get(name)?.conclusion === "success",
+              );
+              if (allPassed) {
+                core.setOutput("passed", "true");
+                await core.summary
+                  .addHeading("Required checks passed")
+                  .addList(requiredWorkflows.map((name) => `${name} succeeded for ${process.env.HEAD_SHA}.`))
+                  .write();
+                return;
+              }
+
+              await new Promise((resolve) => setTimeout(resolve, 20_000));
+            }
+
+            core.setFailed("Timed out waiting for CI and security checks; the PR was not merged.");
+
+      - name: Merge eligible Dependabot patch
+        if: steps.policy.outputs.eligible == 'true' && steps.checks.outputs.passed == 'true'
+        uses: actions/github-script@v7
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pullNumber = context.payload.pull_request.number;
+            const pull = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: pullNumber,
+            });
+
+            if (
+              pull.data.state !== "open" ||
+              pull.data.user.login !== "dependabot[bot]" ||
+              pull.data.head.sha !== process.env.HEAD_SHA
+            ) {
+              core.setFailed("The PR changed or is no longer open; refusing to merge.");
+              return;
+            }
+
+            const result = await github.rest.pulls.merge({
+              owner,
+              repo,
+              pull_number: pullNumber,
+              sha: process.env.HEAD_SHA,
+              merge_method: "squash",
+            });
+            if (!result.data.merged) {
+              core.setFailed(`GitHub did not merge the PR: ${result.data.message}`);
+              return;
+            }
+
+            await core.summary
+              .addHeading("Dependabot patch merged")
+              .addRaw(`Merged ${pull.data.html_url} after CI and security checks passed.`)
+              .write();

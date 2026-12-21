@@ -216,6 +216,8 @@ uv run ruff format .
 
 CI ([ci.yml](.github/workflows/ci.yml)) runs lint, format check and tests on every push and pull request. On `main` it also builds the Docker image and pushes it to Artifact Registry. The [Dockerfile](Dockerfile) installs the package with `uv`; its default command is still the placeholder entry point `legal-rag-chatbot`.
 
+The [Dependabot auto-merge workflow](.github/workflows/dependabot-automerge.yml) merges patch updates only when they change dependency files and both CI and security workflows succeed. Other Dependabot PRs stay open for manual review; the workflow does not modify application code.
+
 ## Notes
 
 - This is a research aid and does not replace legal review. Answers should be verified against the cited sources.
