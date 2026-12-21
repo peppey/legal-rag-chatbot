@@ -170,7 +170,7 @@ uv run python -m legal_rag_chatbot.scripts.evaluate_answers --mode grounded --li
 uv run python -m legal_rag_chatbot.scripts.evaluate_answers --calibration data/evaluation/judge_calibration.json
 ```
 
-Answer evaluations pass the retrieved excerpts to the judge and include them in the report so grounding and citation decisions can be audited. The small, manually labeled calibration set checks judge agreement on supported, incomplete, unsupported and abstained answers; it is a consistency check, not a substitute for legal review.
+In `rerank` mode, answer evaluations pass the retrieved excerpts to the judge and include them in the report so grounding and citation decisions can be audited. The `grounded` mode currently returns no source metadata to the evaluator, so grounding and citation accuracy are marked as not assessable there. The small, manually labeled calibration set checks judge agreement on supported, incomplete, unsupported and abstained answers; it is a consistency check, not a substitute for legal review.
 
 Both evaluation scripts accept `--limit N` for a quick run, `--workers` and `--output` for the report path (default: `data/evaluation/results/`). The relevance labels belong to specific document contents. If you change the documents substantially, review the labels and re-import the corpus before comparing results with older reports.
 

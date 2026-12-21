@@ -1,5 +1,9 @@
+import json
 import math
+from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from legal_rag_chatbot.evaluation import answer_eval, metrics
 from legal_rag_chatbot.evaluation.retrieval_eval import map_chunk_to_document
@@ -122,3 +126,29 @@ def test_aggregate_includes_grounding_and_citation_distributions() -> None:
     assert summary["completeness"]["vollständig"] == 1.0
     assert summary["groundedness"]["belegt"] == 1.0
     assert summary["citation_accuracy"]["korrekt"] == 1.0
+
+
+def test_human_labeled_calibration_cases_match_their_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calibration_path = (
+        Path(__file__).resolve().parents[1]
+        / "data"
+        / "evaluation"
+        / "judge_calibration.json"
+    )
+    cases = json.loads(calibration_path.read_text(encoding="utf-8"))["cases"]
+    monkeypatch.setattr(
+        answer_eval,
+        "judge",
+        lambda client, question, answer: answer_eval.Judgement(
+            reasoning="Testurteil", **question["expected"]
+        ),
+    )
+
+    results = [
+        answer_eval.evaluate_calibration_case(object(), case) for case in cases
+    ]
+
+    assert len(results) == 4
+    assert all(all(result["matches"].values()) for result in results)
