@@ -60,6 +60,18 @@ def test_other_formats_never_use_ocr() -> None:
         extract_text_units("leer.txt", b"  \n", _fail)
 
 
+def test_a_malformed_pdf_is_reported_as_an_extraction_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(reader):
+        raise EOFError("truncated PDF")
+
+    monkeypatch.setattr("legal_rag_chatbot.ingestion.extract.PdfReader", fail)
+
+    with pytest.raises(ExtractionError, match="nicht gelesen"):
+        extract_text_units("defekt.pdf", b"not a pdf")
+
+
 def _document() -> documentai.Document:
     text = "Seite eins\nAbsatz A\nSeite zwei\n"
     Segment = documentai.Document.TextAnchor.TextSegment

@@ -39,18 +39,73 @@ Embedder = Callable[[list[str], str], np.ndarray]
 
 def embed_texts(texts: list[str], task_type: str) -> np.ndarray:
     """Embed texts with Vertex AI and return L2-normalized row vectors."""
+    if not texts:
+        return np.empty((0, 0), dtype=np.float32)
     client = genai_client()
     config = types.EmbedContentConfig(task_type=task_type)
-    vectors: list[list[float]] = []
+    vectors: list[np.ndarray] = []
+    dimensions: int | None = None
     for start in range(0, len(texts), EMBED_BATCH_SIZE):
+        batch = texts[start : start + EMBED_BATCH_SIZE]
         response = client.models.embed_content(
             model=EMBEDDING_MODEL,
-            contents=texts[start : start + EMBED_BATCH_SIZE],
+            contents=batch,
             config=config,
         )
-        vectors.extend(e.values for e in response.embeddings or [])
-    matrix = np.asarray(vectors, dtype=np.float32)
-    return matrix / np.linalg.norm(matrix, axis=1, keepdims=True)
+        embeddings = getattr(response, "embeddings", None)
+        if embeddings is None:
+            raise RuntimeError(
+                "Ungültige Embedding-Antwort: keine Vektorwerte vorhanden."
+            )
+        if len(embeddings) != len(batch):
+            raise RuntimeError(
+                "Ungültige Embedding-Antwort: Anzahl der Vektoren stimmt "
+                f"nicht mit {len(batch)} Eingabetexten überein."
+            )
+        for embedding in embeddings:
+            values = getattr(embedding, "values", None)
+            if values is None:
+                raise RuntimeError(
+                    "Ungültige Embedding-Antwort: ein Vektor enthält keine Werte."
+                )
+            try:
+                vector = np.asarray(values, dtype=np.float32)
+            except (TypeError, ValueError) as error:
+                raise RuntimeError(
+                    "Ungültige Embedding-Antwort: Vektorwerte sind nicht numerisch."
+                ) from error
+            if vector.size == 0:
+                raise RuntimeError(
+                    "Ungültige Embedding-Antwort: ein Vektor enthält keine Werte."
+                )
+            if vector.ndim != 1:
+                raise RuntimeError(
+                    "Ungültige Embedding-Antwort: Vektorwerte sind nicht eindimensional."
+                )
+            if dimensions is None:
+                dimensions = vector.size
+            elif vector.size != dimensions:
+                raise RuntimeError(
+                    "Ungültige Embedding-Antwort: Vektoren haben inkonsistente Dimensionen."
+                )
+            if not np.isfinite(vector).all():
+                raise RuntimeError(
+                    "Ungültige Embedding-Antwort: Vektor enthält nicht-finite Werte."
+                )
+            with np.errstate(over="ignore"):
+                norm = np.linalg.norm(vector)
+            if not np.isfinite(norm):
+                raise RuntimeError(
+                    "Ungültige Embedding-Antwort: Vektornorm ist nicht endlich."
+                )
+            if norm == 0:
+                raise RuntimeError(
+                    "Ungültige Embedding-Antwort: Vektor enthält einen Nullvektor."
+                )
+            vectors.append(vector)
+    matrix = np.vstack(vectors).astype(np.float32, copy=False)
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    return matrix / norms
 
 
 @dataclass

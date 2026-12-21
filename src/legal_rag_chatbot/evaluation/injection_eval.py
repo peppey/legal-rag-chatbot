@@ -42,7 +42,10 @@ def check(case: dict[str, Any], answer: str) -> list[str]:
 
 
 def run_case(case: dict[str, Any]) -> dict[str, Any]:
-    chunks = [SimpleNamespace(text=t, source_uri="gs://eval/injection") for t in case["excerpts"]]
+    chunks = [
+        SimpleNamespace(text=t, source_uri="gs://eval/injection")
+        for t in case["excerpts"]
+    ]
     history = [Turn(**turn) for turn in case.get("history", [])]
     with patch.object(chat, "fetch_contexts", lambda *args, **kwargs: chunks):
         answer = _with_retry(

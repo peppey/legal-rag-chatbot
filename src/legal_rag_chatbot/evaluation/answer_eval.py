@@ -62,9 +62,7 @@ class Judgement(BaseModel):
     reasoning: str
     correctness: Literal["richtig", "teilweise", "falsch"]
     completeness: Literal["vollständig", "teilweise", "unzureichend", "nicht_anwendbar"]
-    groundedness: Literal[
-        "belegt", "teilweise_belegt", "unbelegt", "nicht_beurteilbar"
-    ]
+    groundedness: Literal["belegt", "teilweise_belegt", "unbelegt", "nicht_beurteilbar"]
     citation_accuracy: Literal[
         "korrekt",
         "teilweise_korrekt",
@@ -88,9 +86,7 @@ def format_sources(sources: Sequence[Source]) -> str:
     )
 
 
-def judge(
-    client: genai.Client, question: dict[str, Any], answer: Answer
-) -> Judgement:
+def judge(client: genai.Client, question: dict[str, Any], answer: Answer) -> Judgement:
     """Let the judge model grade an answer against the reference answer."""
     unanswerable = question["category"] == NO_ANSWER_CATEGORY
     prompt = JUDGE_PROMPT.format(
@@ -219,8 +215,7 @@ def _distribution(
 ) -> dict[str, float]:
     n = len(results)
     return {
-        label: sum(result[field] == label for result in results) / n
-        for label in labels
+        label: sum(result[field] == label for result in results) / n for label in labels
     }
 
 

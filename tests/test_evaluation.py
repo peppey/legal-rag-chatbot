@@ -63,8 +63,7 @@ def test_judge_receives_source_excerpts_and_returns_added_dimensions() -> None:
     client = SimpleNamespace(
         models=SimpleNamespace(
             generate_content=lambda **kwargs: (
-                prompts.append(kwargs["contents"])
-                or SimpleNamespace(parsed=judgement)
+                prompts.append(kwargs["contents"]) or SimpleNamespace(parsed=judgement)
             )
         )
     )
@@ -146,9 +145,7 @@ def test_human_labeled_calibration_cases_match_their_schema(
         ),
     )
 
-    results = [
-        answer_eval.evaluate_calibration_case(object(), case) for case in cases
-    ]
+    results = [answer_eval.evaluate_calibration_case(object(), case) for case in cases]
 
     assert len(results) == 4
     assert all(all(result["matches"].values()) for result in results)

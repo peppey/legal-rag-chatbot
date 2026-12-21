@@ -43,7 +43,9 @@ def _pdf_units(data: bytes) -> list[TextUnit]:
         if reader.is_encrypted:
             raise ExtractionError("Passwortgeschützte PDFs werden nicht unterstützt.")
         pages = [page.extract_text() or "" for page in reader.pages]
-    except PyPdfError as error:
+    except ExtractionError:
+        raise
+    except (PyPdfError, EOFError, OSError, ValueError) as error:
         raise ExtractionError("Die PDF-Datei konnte nicht gelesen werden.") from error
     return [
         (number, [text] if text.strip() else []) for number, text in enumerate(pages, 1)
