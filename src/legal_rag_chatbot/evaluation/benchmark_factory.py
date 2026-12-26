@@ -47,6 +47,7 @@ class ProviderFactoryResult:
     provider_names: tuple[str, str]
     judge: MockJudge
     judge_name: str
+    judge_token_reservation_per_call: int
 
 
 def _default_genai_client(timeout_seconds: float):
@@ -102,6 +103,7 @@ class BenchmarkProviderFactory:
         langdock_retries: int = 0,
         langdock_cost_reservation_microunits: int = 1,
         judge_cost_ceiling_microunits_per_call: int = 1,
+        judge_token_reservation_per_call: int | None = None,
         genai_client_factory: Callable[[float], object] | None = None,
         rag_client_factory: Callable[[], object] | None = None,
         langdock_transport: object | None = None,
@@ -129,6 +131,7 @@ class BenchmarkProviderFactory:
         self.judge_cost_ceiling_microunits_per_call = (
             judge_cost_ceiling_microunits_per_call
         )
+        self.judge_token_reservation_per_call = judge_token_reservation_per_call
         self.genai_client_factory = genai_client_factory or _default_genai_client
         self.rag_client_factory = rag_client_factory or _default_rag_client
         self.langdock_transport = langdock_transport
@@ -242,6 +245,8 @@ class BenchmarkProviderFactory:
             or self.langdock_token_limit < 1
             or type(self.judge_cost_ceiling_microunits_per_call) is not int
             or self.judge_cost_ceiling_microunits_per_call < 1
+            or type(self.judge_token_reservation_per_call) is not int
+            or self.judge_token_reservation_per_call < 1
             or spend_limit < langdock_bound
             or vertex_spend_limit
             < self.local_attempt_limit * self.local_cost_reservation_microunits
@@ -256,8 +261,9 @@ class BenchmarkProviderFactory:
             answer_calls * (self.local_attempt_limit + self.langdock_retries + 1)
             + judge_calls
         )
-        total_tokens = answer_calls * (
-            self.local_token_limit + self.langdock_token_limit
+        total_tokens = (
+            answer_calls * (self.local_token_limit + self.langdock_token_limit)
+            + judge_calls * self.judge_token_reservation_per_call
         )
         total_cost = (
             answer_calls
@@ -340,6 +346,7 @@ class BenchmarkProviderFactory:
                 ),
                 usage=BenchmarkUsage(
                     tokens=measured.tokens,
+                    observed_tokens_partial=measured.observed_tokens_partial,
                     cost_microunits=measured.reserved_cost_microunits,
                     physical_calls=measured.attempts,
                     latency_ms=measured.latency_ms,
@@ -391,4 +398,5 @@ class BenchmarkProviderFactory:
             provider_names=("local-vertex", "langdock-agent"),
             judge=judge,
             judge_name="injected-judge" if self.judge else "answer_eval",
+            judge_token_reservation_per_call=self.judge_token_reservation_per_call,
         )

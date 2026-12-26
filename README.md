@@ -188,6 +188,8 @@ The experimental `legal_rag_chatbot.evaluation.benchmark_runner` supports `--dry
 
 The factory creates the existing `LocalRagAdapter` and `LangdockAdapter` with injected SDK/HTTP clients and an independently injected judge in `offline_test_mode`; all injected components must explicitly identify themselves as offline. Benchmark-only Vertex call context passes through route, rewrite, RAG file listing/retrieval/ranking and answer generation; it reserves budgets before attempts, disables automatic SDK retries, applies bounded timeouts/output-token caps, and records usage metadata or N/A. Production chat calls without this context retain their existing client configuration. Retrieval/ranker usage may be unavailable; reports preserve it as null with a denominator, and costs are conservative reservations rather than provider billing records. Failed-call reports include declared maximum budget ceilings separately as upper bounds, not measured consumption. The factory currently refuses live construction before creating clients because external hard spend caps cannot be independently verified by this code.
 
+Vertex token totals use the reported total token count, not a sum that omits thinking or tool-use tokens. Failed or unmeasured attempts make the total N/A; separately reported observed tokens are only a partial sum. Preflight includes the configured per-call judge token reservation, which is an estimate, not a provider-enforced limit. The current answer-evaluation judge does not expose usage, so its reported measured tokens are N/A. Checkpoints created with the earlier usage schema cannot be resumed because their token totals may be incomplete.
+
 An offline synthetic demonstration can run both mock providers and a mock judge:
 
 ```bash

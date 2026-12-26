@@ -42,7 +42,7 @@ def test_retry_reserves_attempt_cost_and_token_budget_before_each_call():
             raise RetryableError()
         return SimpleNamespace(
             usage_metadata=SimpleNamespace(
-                prompt_token_count=3, candidates_token_count=2
+                prompt_token_count=3, candidates_token_count=2, total_token_count=5
             )
         )
 
@@ -53,8 +53,36 @@ def test_retry_reserves_attempt_cost_and_token_budget_before_each_call():
     assert usage.attempts == 2
     assert usage.reserved_cost_microunits == 20
     assert usage.reserved_tokens == 10
-    assert usage.tokens == 5
+    assert usage.tokens is None
+    assert usage.observed_tokens_partial == 5
+    assert usage.unavailable_operations == ("answer",)
     assert usage.operations == ("answer", "answer")
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        (
+            {
+                "totalTokenCount": 17,
+                "thoughtsTokenCount": 5,
+                "toolUsePromptTokenCount": 3,
+            },
+            17,
+        ),
+        ({"total_token_count": 9}, 9),
+        ({"promptTokenCount": 3, "candidatesTokenCount": 2}, None),
+        ({"totalTokenCount": True}, None),
+        ({"totalTokenCount": -1}, None),
+        ({}, None),
+    ],
+)
+def test_total_tokens_are_reported_only_when_complete(metadata, expected):
+    session = _session(max_tokens=30)
+    session.call("answer", lambda _timeout: {"usageMetadata": metadata})
+
+    assert session.usage().tokens == expected
+    assert session.usage().observed_tokens_partial == expected
 
 
 def test_budget_is_checked_before_an_additional_sdk_attempt():

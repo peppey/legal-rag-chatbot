@@ -296,8 +296,13 @@ def _valid_result(
             "unavailable_operations",
             "not_applicable_operations",
             "cost_basis",
+            "observed_tokens_partial",
         }
         or (usage["tokens"] is not None and not _nonnegative(usage["tokens"]))
+        or (
+            usage.get("observed_tokens_partial") is not None
+            and not _nonnegative(usage["observed_tokens_partial"])
+        )
         or (
             usage["reserved_tokens"] is not None
             and not _nonnegative(usage["reserved_tokens"])
@@ -306,6 +311,10 @@ def _valid_result(
         or not _positive(usage["physical_calls"])
         or (usage["latency_ms"] is not None and not _nonnegative(usage["latency_ms"]))
         or (usage["tokens"] is not None and usage["tokens"] > spec.max_tokens)
+        or (
+            usage.get("observed_tokens_partial") is not None
+            and usage["observed_tokens_partial"] > spec.max_tokens
+        )
         or (
             usage["reserved_tokens"] is not None
             and usage["reserved_tokens"] > spec.max_tokens
@@ -490,6 +499,10 @@ def run_benchmark(
                     or (usage.tokens is not None and not _nonnegative(usage.tokens))
                     or not _nonnegative(usage.cost_microunits)
                     or (usage.tokens is not None and usage.tokens > spec.max_tokens)
+                    or (
+                        usage.observed_tokens_partial is not None
+                        and usage.observed_tokens_partial > spec.max_tokens
+                    )
                     or (
                         usage.reserved_tokens is not None
                         and (
@@ -691,6 +704,9 @@ def main(
                 factory_result.provider_names,
                 judge=factory_result.judge,
                 judge_name=factory_result.judge_name,
+                judge_token_reservation_per_call=(
+                    factory_result.judge_token_reservation_per_call
+                ),
                 resume=args.resume,
             )
             return 0

@@ -249,6 +249,7 @@ def run_provider_pipeline(
     *,
     judge: MockJudge,
     judge_name: str,
+    judge_token_reservation_per_call: int | None = None,
     resume: bool = False,
     mock: bool = False,
 ) -> Path:
@@ -261,7 +262,28 @@ def run_provider_pipeline(
     ):
         raise BenchmarkError("Judge authorization and budget are not complete.")
     maximum_judge_calls = len(cases) * 2 * config.repetitions
+    if judge_token_reservation_per_call is not None:
+        if (
+            type(judge_token_reservation_per_call) is not int
+            or judge_token_reservation_per_call < 1
+        ):
+            raise BenchmarkError("Judge token reservation must be positive.")
+        provider_tokens = (
+            sum(provider.spec.max_tokens for provider in providers)
+            * len(cases)
+            * config.repetitions
+        )
+        if (
+            provider_tokens + maximum_judge_calls * judge_token_reservation_per_call
+            > config.max_tokens
+        ):
+            raise BenchmarkError("Provider and judge token reservations exceed budget.")
     if isinstance(judge, AnswerEvalJudgeAdapter):
+        if (
+            type(judge_token_reservation_per_call) is not int
+            or judge_token_reservation_per_call < 1
+        ):
+            raise BenchmarkError("Judge token reservation is required.")
         judge_total_cost = maximum_judge_calls * judge.cost_ceiling_microunits_per_call
         if judge_total_cost > config.max_cost_microunits:
             raise BenchmarkError(
@@ -389,6 +411,10 @@ def run_provider_pipeline(
             "unattempted_answers": len(cases) * config.repetitions,
             "tokens": 0,
             "tokens_denominator": 0,
+            "observed_tokens_partial": 0,
+            "observed_tokens_partial_denominator": 0,
+            "physical_calls": 0,
+            "physical_calls_denominator": 0,
             "reserved_tokens": 0,
             "reserved_tokens_denominator": 0,
             "reserved_cost_microunits": 0,
@@ -454,12 +480,18 @@ def run_provider_pipeline(
                 stats["error_attempt_upper_bound_denominator"] += 1
             continue
         usage = result["usage"]
+        stats["physical_calls"] += usage["physical_calls"]
+        stats["physical_calls_denominator"] += 1
         stats["reserved_cost_microunits"] += usage["cost_microunits"]
         stats["cost_denominator"] += 1
         stats["cost_basis_counts"][usage["cost_basis"]] += 1
         if usage["tokens"] is not None:
             stats["tokens"] += usage["tokens"]
             stats["tokens_denominator"] += 1
+        partial = usage.get("observed_tokens_partial")
+        if partial is not None:
+            stats["observed_tokens_partial"] += partial
+            stats["observed_tokens_partial_denominator"] += 1
         if usage["reserved_tokens"] is not None:
             stats["reserved_tokens"] += usage["reserved_tokens"]
             stats["reserved_tokens_denominator"] += 1
@@ -482,6 +514,8 @@ def run_provider_pipeline(
             if stats["reserved_tokens_denominator"] == stats["expected_answers"]
             else None
         )
+        if not stats["observed_tokens_partial_denominator"]:
+            stats["observed_tokens_partial"] = None
         stats["mean_latency_ms"] = (
             stats["latency_ms_total"] / stats["latency_denominator"]
             if stats["latency_denominator"]
@@ -503,6 +537,21 @@ def run_provider_pipeline(
         "judge": judge_name,
         "judge_budget": {
             "expected_calls": len(cases) * 2 * config.repetitions,
+            "completed_calls": sum(
+                record["status"] == "complete" for record in judge_records
+            ),
+            "token_reservation_per_call": judge_token_reservation_per_call,
+            "total_token_reservation": (
+                maximum_judge_calls * judge_token_reservation_per_call
+                if judge_token_reservation_per_call is not None
+                else None
+            ),
+            "token_reservation_is_hard_limit": False,
+            "measured_tokens": None,
+            "measured_tokens_denominator": 0,
+            "unavailable_usage_calls": sum(
+                record["status"] == "complete" for record in judge_records
+            ),
             "cost_ceiling_microunits_per_call": getattr(
                 judge, "cost_ceiling_microunits_per_call", None
             ),

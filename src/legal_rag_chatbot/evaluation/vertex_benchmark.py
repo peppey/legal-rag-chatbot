@@ -13,24 +13,29 @@ class VertexBenchmarkLimitError(RuntimeError):
 
 
 def _usage_tokens(response: object) -> int | None:
-    usage = getattr(response, "usage_metadata", None)
+    usage = (
+        response.get("usageMetadata", response.get("usage_metadata"))
+        if isinstance(response, dict)
+        else getattr(
+            response, "usage_metadata", getattr(response, "usageMetadata", None)
+        )
+    )
     if usage is None:
         return None
-    prompt = getattr(usage, "prompt_token_count", None)
-    candidates = getattr(usage, "candidates_token_count", None)
-    if (
-        type(prompt) is not int
-        or prompt < 0
-        or type(candidates) is not int
-        or candidates < 0
-    ):
-        return None
-    return prompt + candidates
+    total = (
+        usage.get("totalTokenCount", usage.get("total_token_count"))
+        if isinstance(usage, dict)
+        else getattr(
+            usage, "total_token_count", getattr(usage, "totalTokenCount", None)
+        )
+    )
+    return total if type(total) is int and total >= 0 else None
 
 
 @dataclass(frozen=True)
 class VertexUsage:
     tokens: int | None
+    observed_tokens_partial: int | None
     attempts: int
     reserved_cost_microunits: int
     reserved_tokens: int
@@ -115,6 +120,7 @@ class VertexBenchmarkSession:
         self._reserved_cost = 0
         self._reserved_tokens = 0
         self._observed_tokens = 0
+        self._measured_attempts = 0
         self._all_tokens_measured = True
         self._operations: list[str] = []
         self._unavailable: list[str] = []
@@ -173,6 +179,11 @@ class VertexBenchmarkSession:
             try:
                 response = invoke(remaining)
             except Exception as error:
+                if measure_usage:
+                    self._all_tokens_measured = False
+                    self._unavailable.append(operation)
+                elif operation not in self._not_applicable:
+                    self._not_applicable.append(operation)
                 if attempt >= self.retries_per_operation or not self._retryable(error):
                     raise
                 self._sleeper(min(0.1 * (2**attempt), self.remaining_seconds()))
@@ -182,10 +193,10 @@ class VertexBenchmarkSession:
                 tokens = _usage_tokens(response)
                 if tokens is None:
                     self._all_tokens_measured = False
-                    if operation not in self._unavailable:
-                        self._unavailable.append(operation)
+                    self._unavailable.append(operation)
                 else:
                     self._observed_tokens += tokens
+                    self._measured_attempts += 1
                     if self._observed_tokens > self.max_tokens:
                         raise VertexBenchmarkLimitError(
                             "Vertex token budget exceeded after usage measurement."
@@ -198,6 +209,9 @@ class VertexBenchmarkSession:
     def usage(self) -> VertexUsage:
         return VertexUsage(
             tokens=self._observed_tokens if self._all_tokens_measured else None,
+            observed_tokens_partial=(
+                self._observed_tokens if self._measured_attempts else None
+            ),
             attempts=self._attempts,
             reserved_cost_microunits=self._reserved_cost,
             reserved_tokens=self._reserved_tokens,

@@ -114,7 +114,7 @@ class FakeGenAi:
             text=text,
             parsed=parsed,
             usage_metadata=SimpleNamespace(
-                prompt_token_count=10, candidates_token_count=5
+                prompt_token_count=10, candidates_token_count=5, total_token_count=15
             ),
         )
 
@@ -163,7 +163,7 @@ class FakeRag:
         )
         if self.include_usage:
             response.usage_metadata = SimpleNamespace(
-                prompt_token_count=3, candidates_token_count=0
+                prompt_token_count=3, candidates_token_count=0, total_token_count=3
             )
         return response
 
@@ -212,6 +212,7 @@ def _factory(config, auth, genai, rag, transport):
         langdock_transport=transport,
         langdock_cost_reservation_microunits=1,
         judge_cost_ceiling_microunits_per_call=1,
+        judge_token_reservation_per_call=10,
         judge=DeterministicMockJudge(),
     )
 
@@ -246,6 +247,7 @@ def test_factory_creates_real_adapter_classes_and_runs_complete_synthetic_report
         result.provider_names,
         judge=result.judge,
         judge_name=result.judge_name,
+        judge_token_reservation_per_call=result.judge_token_reservation_per_call,
         mock=True,
     )
 
@@ -253,6 +255,8 @@ def test_factory_creates_real_adapter_classes_and_runs_complete_synthetic_report
     checkpoint = json.loads((output / "checkpoint.json").read_text(encoding="utf-8"))
     assert report["overall"]["denominator"] == 2
     assert report["paired_correctness_a_minus_b"]["n"] == 1
+    assert report["judge_budget"]["total_token_reservation"] == 20
+    assert report["judge_budget"]["measured_tokens"] is None
     usage_by_arm = report["resource_usage_by_blind_arm"]
     assert {usage_by_arm[arm]["tokens"] for arm in ("A", "B")} == {33, 7}
     assert all(
@@ -414,7 +418,110 @@ def test_missing_rag_usage_is_na_in_the_blind_resource_report(
 
     assert local_usage["tokens"] is None
     assert local_usage["tokens_denominator"] == 0
+    assert local_usage["observed_tokens_partial"] == 30
+    assert local_usage["observed_tokens_partial_denominator"] == 1
     assert local_usage["unavailable_operations"] == {"retrieval_ranker": 1}
+
+
+def test_retry_unknown_usage_remains_na_in_blind_report(synthetic_factory_inputs):
+    class RetryableError(RuntimeError):
+        def code(self):
+            return 503
+
+    class RetryGenAi(FakeGenAi):
+        def generate_content(self, **kwargs):
+            if not self.calls:
+                self.calls.append(None)
+                raise RetryableError()
+            return super().generate_content(**kwargs)
+
+    _tmp, config, auth = synthetic_factory_inputs
+    factory = _factory(config, auth, RetryGenAi(), FakeRag(), FakeLangdockTransport())
+    factory.retries_per_operation = 1
+    result = factory.build()
+    from legal_rag_chatbot.evaluation.benchmark_pipeline import run_provider_pipeline
+
+    cases = json.loads(config.dataset.read_text(encoding="utf-8"))["questions"]
+    output = run_provider_pipeline(
+        config,
+        cases,
+        result.providers,
+        result.provider_names,
+        judge=result.judge,
+        judge_name=result.judge_name,
+        judge_token_reservation_per_call=result.judge_token_reservation_per_call,
+        mock=True,
+    )
+    report = json.loads((output / "report.json").read_text(encoding="utf-8"))
+    local = next(
+        usage
+        for usage in report["resource_usage_by_blind_arm"].values()
+        if usage["unavailable_operations"]
+    )
+    assert local["tokens"] is None
+    assert local["tokens_denominator"] == 0
+    assert local["observed_tokens_partial"] == 33
+    assert local["unavailable_operations"] == {"rewrite": 1}
+    assert local["reserved_tokens"] == 25
+    assert local["physical_calls"] == 5
+
+
+def test_judge_token_cap_rejected_before_provider_client_construction(
+    synthetic_factory_inputs,
+):
+    _tmp, config, auth = synthetic_factory_inputs
+    factory = _factory(config, auth, object(), object(), FakeLangdockTransport())
+    created = []
+    factory.genai_client_factory = _mark_offline(
+        lambda _timeout: created.append("genai")
+    )
+    factory.rag_client_factory = _mark_offline(lambda: created.append("rag"))
+    factory.judge_token_reservation_per_call = 21
+
+    with pytest.raises(Exception, match="reservations exceed"):
+        factory.build()
+    assert created == []
+
+
+def test_injected_answer_eval_judge_reports_unavailable_usage(
+    synthetic_factory_inputs,
+):
+    class FakeJudgeClient:
+        __benchmark_offline__ = True
+
+    calls = []
+
+    @_mark_offline
+    def fake_judge(_client, question, _answer):
+        calls.append(question["question"])
+        return {"correctness": "richtig"}
+
+    _tmp, config, auth = synthetic_factory_inputs
+    factory = _factory(config, auth, FakeGenAi(), FakeRag(), FakeLangdockTransport())
+    factory.judge = None
+    factory.judge_client = FakeJudgeClient()
+    factory.judge_fn = fake_judge
+    result = factory.build()
+    from legal_rag_chatbot.evaluation.benchmark_pipeline import run_provider_pipeline
+
+    cases = json.loads(config.dataset.read_text(encoding="utf-8"))["questions"]
+    output = run_provider_pipeline(
+        config,
+        cases,
+        result.providers,
+        result.provider_names,
+        judge=result.judge,
+        judge_name=result.judge_name,
+        judge_token_reservation_per_call=result.judge_token_reservation_per_call,
+        mock=True,
+    )
+    report = json.loads((output / "report.json").read_text(encoding="utf-8"))
+    assert len(calls) == 2
+    assert report["judge_budget"]["unavailable_usage_calls"] == 2
+    assert report["judge_budget"]["measured_tokens"] is None
+    assert report["judge_budget"]["measured_tokens_denominator"] == 0
+    assert report["judge_budget"]["total_token_reservation"] == 20
+    assert report["judge_budget"]["token_reservation_is_hard_limit"] is False
 
 
 def test_factory_checks_all_authorization_before_constructing_clients(

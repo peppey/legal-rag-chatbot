@@ -97,6 +97,7 @@ class BenchmarkUsage:
     unavailable_operations: tuple[str, ...] = ()
     not_applicable_operations: tuple[str, ...] = ()
     cost_basis: str = "reported"
+    observed_tokens_partial: int | None = None
 
     def __post_init__(self) -> None:
         if self.tokens is not None and (
@@ -105,6 +106,11 @@ class BenchmarkUsage:
             raise ValueError("tokens must be a non-negative integer or None.")
         if type(self.cost_microunits) is not int or self.cost_microunits < 0:
             raise ValueError("cost_microunits must be a non-negative integer.")
+        if self.observed_tokens_partial is not None and (
+            type(self.observed_tokens_partial) is not int
+            or self.observed_tokens_partial < 0
+        ):
+            raise ValueError("observed_tokens_partial must be non-negative or None.")
         if type(self.physical_calls) is not int or self.physical_calls < 1:
             raise ValueError("physical_calls must be a positive integer.")
         if self.latency_ms is not None and (
