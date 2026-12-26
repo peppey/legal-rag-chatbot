@@ -186,6 +186,22 @@ A real Langdock comparison additionally requires access to the current official 
 
 The experimental `legal_rag_chatbot.evaluation.benchmark_runner` CLI currently only checks input configuration with `--dry-run`; it does not run either provider or verify their budgets. It expects explicit dataset and corpus-manifest paths, an output path outside the repository, roles, phase, seed, repetitions and budget limits. The manifest is a JSON object with `confirmed: true`, a lowercase SHA-256 `corpus_sha256`, and `groups` matching the selected roles. This is a human attestation, not proof of the contents of either remote index. Run `python -m legal_rag_chatbot.evaluation.benchmark_runner --help` for the arguments. The Python helpers are experimental; a real comparison, judge and end-to-end report are not yet wired up.
 
+An offline synthetic demonstration can run both mock providers and a mock judge:
+
+```bash
+python -m legal_rag_chatbot.evaluation.benchmark_runner \
+  --dataset data/evaluation/retrieval_eval.json \
+  --corpus-manifest /outside/repo/corpus-manifest.json \
+  --output /outside/repo \
+  --role a --phase dev --seed 7 \
+  --repetitions 1 --max-questions 84 --max-calls 168 \
+  --max-tokens 16800 --max-cost-microunits 1680 --mock-demo
+```
+
+The demo creates only synthetic answers and requires `/outside/repo/corpus-manifest.json` to contain `confirmed: true`, a corpus SHA-256 and the `groups` for the selected role. It writes an owner-only report, private mapping and checkpoint outside the repository; it never sends the dataset reference answers or relevance labels to an answer provider.
+
+The Langdock adapter is live-gated and is not enabled by the CLI. It uses the public Agent API chat endpoint documented by Langdock's official cookbook: `POST https://api.langdock.com/agent/v1/chat/completions`, with `agentId`, `messages`, `stream=false` and `maxSteps`. Credentials come only from `LANGDOCK_API_KEY` and `LANGDOCK_AGENT_ID`; a live run additionally requires `conservative_cost_microunits_per_call` and a verified `ProviderSpec`. Internal source citations and retrieval rankings are marked unavailable unless a verified response schema provides them. Knowledge-folder search is a separate disabled adapter and is never mixed with agent retrieval results.
+
 ### Prompt injection
 
 [injection_eval.json](data/evaluation/injection_eval.json) holds cases with poisoned excerpts, a forged chat history and system prompt extraction attempts. The search is replaced by fixed excerpts and the answers are checked with regular expressions (no judge). The run exits with a non-zero code if a case fails. The full answers are in the report, because a warning that quotes the injection can trigger a pattern.

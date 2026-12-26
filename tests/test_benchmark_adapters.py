@@ -64,14 +64,14 @@ def test_common_request_and_response_preserve_history_sources_and_usage() -> Non
 def test_local_adapter_fails_closed_without_valid_groups(
     groups: frozenset[str],
 ) -> None:
-    with pytest.raises(PermissionError, match="readable document groups"):
+    with pytest.raises(PermissionError, match="readable"):
         LocalRagAdapter().run(request(access=Access("evaluator", groups)))
 
 
 def test_local_adapter_fails_closed_before_unmetered_rag_call() -> None:
     adapter = LocalRagAdapter()
 
-    with pytest.raises(AdapterNotSupportedError, match="hard per-call"):
+    with pytest.raises(AdapterNotSupportedError, match="live execution is disabled"):
         adapter.run(request())
     assert getattr(adapter, "spec", None) is None
 
@@ -95,6 +95,60 @@ def test_langdock_adapter_fails_closed_without_using_credentials_or_network(
     with pytest.raises(AdapterNotSupportedError) as error:
         LangdockAdapter().run(request())
 
-    assert "official" in str(error.value)
+    assert "live gate" in str(error.value)
     assert "not-a-real-key" not in str(error.value)
     assert getattr(LangdockAdapter(), "spec", None) is None
+
+
+def test_langdock_mock_transport_request_and_retry_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LANGDOCK_API_KEY", "not-a-real-key")
+    monkeypatch.setenv("LANGDOCK_AGENT_ID", "synthetic-agent")
+    monkeypatch.setattr(
+        "legal_rag_chatbot.evaluation.benchmark_adapters.time.sleep",
+        lambda _: None,
+    )
+    calls: list[dict] = []
+
+    class MockTransport:
+        def post(self, url, *, headers, payload, timeout_seconds):
+            calls.append(
+                {
+                    "url": url,
+                    "authorization": headers["Authorization"],
+                    "payload": payload,
+                    "timeout": timeout_seconds,
+                }
+            )
+            if len(calls) == 1:
+                return 503, {}
+            return 200, {
+                "messages": [
+                    {"role": "user", "content": "synthetic question"},
+                    {"role": "assistant", "content": "synthetic answer"},
+                ],
+                "usage": {"total_tokens": 23},
+            }
+
+    adapter = LangdockAdapter(
+        live_gate=True,
+        transport=MockTransport(),
+        retries=1,
+        conservative_cost_microunits_per_call=500,
+        spec=object(),
+    )
+    response = adapter.run(
+        request(history=(Turn(role="user", content="Vorheriger Kontext"),))
+    )
+
+    assert response.answer == "synthetic answer"
+    assert response.sources == ()
+    assert response.usage == BenchmarkUsage(tokens=23, cost_microunits=1000)
+    assert len(calls) == 2
+    assert calls[0]["url"] == "https://api.langdock.com/agent/v1/chat/completions"
+    assert calls[0]["authorization"].startswith("Bearer ")
+    assert calls[0]["payload"]["messages"][-1]["role"] == "user"
+    assert calls[0]["payload"]["messages"][-1]["parts"][0]["text"] == (
+        "Welche Kündigungsfrist gilt?"
+    )

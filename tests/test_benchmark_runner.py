@@ -25,11 +25,20 @@ def setup_run(tmp_path, monkeypatch):
             {
                 "questions": [
                     {
+                        "id": "SYN-001",
                         "question": "private question",
                         "history": [{"role": "user", "content": "private history"}],
                         "reference_answer": "must not be sent",
+                        "category": "synthetic",
+                        "difficulty": "leicht",
                     },
-                    {"question": "another question"},
+                    {
+                        "id": "SYN-002",
+                        "question": "another question",
+                        "reference_answer": "Eine zweite Antwort.",
+                        "category": "synthetic",
+                        "difficulty": "mittel",
+                    },
                 ]
             }
         )
@@ -265,3 +274,61 @@ def test_cli_dry_run_never_executes(setup_run, capsys):
     assert runner.main(args) == 1
     assert not list(config.output.glob("benchmark-*"))
     assert capsys.readouterr() == ("", "")
+
+
+def test_complete_mock_pipeline_has_blinding_report_and_no_gold_in_provider_calls(
+    setup_run,
+) -> None:
+    config, _ = setup_run
+    config = replace(config, repetitions=1)
+    from legal_rag_chatbot.evaluation.benchmark_pipeline import run_mock_pipeline
+
+    output = run_mock_pipeline(config)
+
+    report = json.loads((output / "report.json").read_text())
+    mapping = json.loads((output / "private-mapping.json").read_text())
+    checkpoint = json.loads((output / "checkpoint.json").read_text())
+    assert report["kind"] == "offline_mock_benchmark"
+    assert report["overall"]["denominator"] == 4
+    assert report["human_review"] == "required"
+    assert "gold_leaked_to_answer_providers" in report
+    assert report["gold_leaked_to_answer_providers"] is False
+    assert len(mapping) == 2
+    assert all(
+        "reference_answer" not in str(result)
+        for result in checkpoint["state"]["results"]
+    )
+
+
+def test_cli_mock_demo_runs_offline_pipeline(setup_run) -> None:
+    config, _ = setup_run
+    args = [
+        "--dataset",
+        str(config.dataset),
+        "--corpus-manifest",
+        str(config.corpus_manifest),
+        "--output",
+        str(config.output),
+        "--role",
+        "a",
+        "--phase",
+        "dev",
+        "--seed",
+        "7",
+        "--repetitions",
+        "1",
+        "--max-questions",
+        "2",
+        "--max-calls",
+        "4",
+        "--max-tokens",
+        "800",
+        "--max-cost-microunits",
+        "80",
+        "--mock-demo",
+    ]
+
+    assert runner.main(args) == 0
+    output = next(path for path in config.output.glob("benchmark-*") if path.is_dir())
+    assert (output / "report.json").is_file()
+    assert (output / "private-mapping.json").is_file()

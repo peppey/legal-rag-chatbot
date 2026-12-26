@@ -518,6 +518,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--context-k", type=int, default=5)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--mock-demo",
+        action="store_true",
+        help="Run two synthetic mock providers and a mock judge outside the repo.",
+    )
+    parser.add_argument(
+        "--live-gate",
+        action="store_true",
+        help="Unused by the current CLI; real provider execution remains disabled.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume an existing mock or live benchmark checkpoint.",
+    )
     args = parser.parse_args(argv)
     config = BenchmarkConfig(
         args.dataset,
@@ -537,8 +552,25 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         _inputs(config)
-        if not args.dry_run:
-            raise BenchmarkError("No provider adapters are wired into the CLI")
+        if args.dry_run:
+            return 0
+        if args.mock_demo:
+            if args.live_gate:
+                raise BenchmarkError(
+                    "The mock pipeline cannot be combined with the live gate."
+                )
+            from legal_rag_chatbot.evaluation.benchmark_pipeline import (
+                run_mock_pipeline,
+            )
+
+            run_mock_pipeline(config, resume=args.resume)
+            return 0
+        if args.live_gate:
+            raise BenchmarkError(
+                "Live provider adapters are not wired into the CLI; "
+                "their credentials and measured usage must be supplied explicitly."
+            )
+        raise BenchmarkError("No provider adapters are wired into the CLI")
         return 0
     except (BenchmarkError, OSError):
         return 1
