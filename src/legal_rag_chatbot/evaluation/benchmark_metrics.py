@@ -45,6 +45,7 @@ def create_blind_benchmark(
     cases: Sequence[Mapping[str, Any]],
     systems: Sequence[str],
     seed: int,
+    repetitions: int = 1,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Create question-only A/B answer requests and a separate private mapping.
 
@@ -54,6 +55,8 @@ def create_blind_benchmark(
     """
     if len(systems) != 2 or systems[0] == systems[1]:
         raise ValueError("Exactly two distinct systems are required.")
+    if type(repetitions) is not int or repetitions < 1:
+        raise ValueError("repetitions must be a positive integer.")
 
     rng = random.Random(seed)
     requests: list[dict[str, Any]] = []
@@ -78,15 +81,17 @@ def create_blind_benchmark(
             "case_id": case_id,
             "systems": {"A": assigned[0], "B": assigned[1]},
         }
-        for arm in ("A", "B"):
-            request: dict[str, Any] = {
-                "blind_case_id": blind_id,
-                "arm": arm,
-                "question": case["question"],
-            }
-            if "history" in case:
-                request["history"] = case["history"]
-            requests.append(request)
+        for repetition in range(repetitions):
+            for arm in ("A", "B"):
+                request: dict[str, Any] = {
+                    "blind_case_id": blind_id,
+                    "arm": arm,
+                    "repetition": repetition,
+                    "question": case["question"],
+                }
+                if "history" in case:
+                    request["history"] = case["history"]
+                requests.append(request)
 
     rng.shuffle(requests)
     return requests, private_mapping
@@ -97,6 +102,7 @@ def create_judge_records(
     responses: Sequence[Mapping[str, Any]],
     cases: Sequence[Mapping[str, Any]],
     private_mapping: Mapping[str, Mapping[str, Any]],
+    repetitions: int | None = None,
 ) -> list[dict[str, Any]]:
     """Join blinded answers to gold references for judging, without identities.
 
@@ -105,15 +111,25 @@ def create_judge_records(
     The original case/system identifiers remain only in ``private_mapping``.
     """
     cases_by_id = {str(case["id"]): case for case in cases}
-    request_index: dict[tuple[str, str], Mapping[str, Any]] = {}
+    if repetitions is not None and (type(repetitions) is not int or repetitions < 1):
+        raise ValueError("repetitions must be a positive integer.")
+    request_index: dict[tuple[str, str, int], Mapping[str, Any]] = {}
     for item in requests:
-        key = (str(item["blind_case_id"]), str(item["arm"]))
+        key = (
+            str(item["blind_case_id"]),
+            str(item["arm"]),
+            int(item.get("repetition", 0)),
+        )
         if key in request_index:
             raise ValueError("Duplicate request for blinded arm.")
         request_index[key] = item
-    response_index: dict[tuple[str, str], Mapping[str, Any]] = {}
+    response_index: dict[tuple[str, str, int], Mapping[str, Any]] = {}
     for response in responses:
-        key = (str(response["blind_case_id"]), str(response["arm"]))
+        key = (
+            str(response["blind_case_id"]),
+            str(response["arm"]),
+            int(response.get("repetition", 0)),
+        )
         if key in response_index:
             raise ValueError("Duplicate response for blinded arm.")
         response_index[key] = response
@@ -124,68 +140,81 @@ def create_judge_records(
         if case_id not in cases_by_id:
             raise ValueError("Private mapping references an unknown case.")
         case = cases_by_id[case_id]
-        for arm in ("A", "B"):
-            key = (blind_id, arm)
-            has_request = key in request_index
-            has_response = key in response_index
-            if not (has_request and has_response):
-                if not has_request and not has_response:
-                    status = "missing_request_and_response"
-                elif not has_request:
-                    status = "missing_request"
-                else:
-                    status = "missing_response"
-                records.append(
-                    {
-                        "blind_case_id": blind_id,
-                        "arm": arm,
-                        "status": status,
-                    }
-                )
-                continue
-            response = response_index[key]
-            if response.get("status") not in {"ok", "success"}:
-                records.append(
-                    {
-                        "blind_case_id": blind_id,
-                        "arm": arm,
-                        "status": (
-                            "response_error"
-                            if response.get("status") == "error"
-                            else "response_status_missing_or_invalid"
-                        ),
-                    }
-                )
-                continue
-            if response.get("answer") is None:
-                records.append(
-                    {
-                        "blind_case_id": blind_id,
-                        "arm": arm,
-                        "status": "missing_answer",
-                    }
-                )
-                continue
-            record: dict[str, Any] = {
-                "blind_case_id": blind_id,
-                "arm": arm,
-                "status": "complete",
-                "question": request_index[key]["question"],
-                "reference_answer": case["reference_answer"],
-                "answer": str(response["answer"]),
-                "sources": normalize_sources(response.get("sources", [])),
-                "unanswerable": bool(
-                    case.get(
-                        "unanswerable",
-                        case.get("category") == "nicht_im_korpus",
+        case_repetitions = sorted(
+            {key[2] for key in request_index if key[0] == blind_id}
+            | {key[2] for key in response_index if key[0] == blind_id}
+        )
+        if repetitions is not None:
+            case_repetitions = list(range(repetitions))
+        elif not case_repetitions:
+            case_repetitions = [0]
+        for repetition in case_repetitions:
+            for arm in ("A", "B"):
+                key = (blind_id, arm, repetition)
+                has_request = key in request_index
+                has_response = key in response_index
+                if not (has_request and has_response):
+                    if not has_request and not has_response:
+                        status = "missing_request_and_response"
+                    elif not has_request:
+                        status = "missing_request"
+                    else:
+                        status = "missing_response"
+                    records.append(
+                        {
+                            "blind_case_id": blind_id,
+                            "arm": arm,
+                            "repetition": repetition,
+                            "status": status,
+                        }
                     )
-                ),
-            }
-            if "history" in request_index[key]:
-                record["history"] = request_index[key]["history"]
-            if "category" in case:
-                record["category"] = case["category"]
-            records.append(record)
+                    continue
+                response = response_index[key]
+                if response.get("status") not in {"ok", "success"}:
+                    records.append(
+                        {
+                            "blind_case_id": blind_id,
+                            "arm": arm,
+                            "repetition": repetition,
+                            "status": (
+                                "response_error"
+                                if response.get("status") == "error"
+                                else "response_status_missing_or_invalid"
+                            ),
+                        }
+                    )
+                    continue
+                if response.get("answer") is None:
+                    records.append(
+                        {
+                            "blind_case_id": blind_id,
+                            "arm": arm,
+                            "repetition": repetition,
+                            "status": "missing_answer",
+                        }
+                    )
+                    continue
+                record: dict[str, Any] = {
+                    "blind_case_id": blind_id,
+                    "arm": arm,
+                    "repetition": repetition,
+                    "status": "complete",
+                    "question": request_index[key]["question"],
+                    "reference_answer": case["reference_answer"],
+                    "answer": str(response["answer"]),
+                    "sources": normalize_sources(response.get("sources", [])),
+                    "unanswerable": bool(
+                        case.get(
+                            "unanswerable",
+                            case.get("category") == "nicht_im_korpus",
+                        )
+                    ),
+                }
+                if "history" in request_index[key]:
+                    record["history"] = request_index[key]["history"]
+                if "category" in case:
+                    record["category"] = case["category"]
+                records.append(record)
     return records
 
 

@@ -1,10 +1,13 @@
 from dataclasses import FrozenInstanceError
+from urllib.error import HTTPError
 
 import pytest
 
+from legal_rag_chatbot import prompts
 from legal_rag_chatbot.access import Access
 from legal_rag_chatbot.evaluation.benchmark_adapters import (
     AdapterNotSupportedError,
+    BenchmarkAdapterError,
     BenchmarkRequest,
     BenchmarkResponse,
     BenchmarkSource,
@@ -12,7 +15,9 @@ from legal_rag_chatbot.evaluation.benchmark_adapters import (
     LangdockAdapter,
     LocalRagAdapter,
     Turn,
+    UrlLibTransport,
 )
+from legal_rag_chatbot.evaluation.benchmark_runner import ProviderSpec
 
 
 def request(access: Access | None = None, **kwargs) -> BenchmarkRequest:
@@ -105,6 +110,8 @@ def test_langdock_mock_transport_request_and_retry_boundaries(
 ) -> None:
     monkeypatch.setenv("LANGDOCK_API_KEY", "not-a-real-key")
     monkeypatch.setenv("LANGDOCK_AGENT_ID", "synthetic-agent")
+    monkeypatch.setenv("LANGDOCK_SPEND_LIMIT_CONFIRMED", "1")
+    monkeypatch.setenv("LANGDOCK_SPEND_LIMIT_MICROUNITS", "100000")
     monkeypatch.setattr(
         "legal_rag_chatbot.evaluation.benchmark_adapters.time.sleep",
         lambda _: None,
@@ -122,21 +129,43 @@ def test_langdock_mock_transport_request_and_retry_boundaries(
                 }
             )
             if len(calls) == 1:
-                return 503, {}
-            return 200, {
-                "messages": [
-                    {"role": "user", "content": "synthetic question"},
-                    {"role": "assistant", "content": "synthetic answer"},
-                ],
-                "usage": {"total_tokens": 23},
-            }
+                return (
+                    503,
+                    {},
+                    {
+                        "x-usage-input-tokens": "3",
+                        "x-usage-output-tokens": "4",
+                    },
+                )
+            return (
+                200,
+                {
+                    "messages": [
+                        {"role": "user", "content": "synthetic question"},
+                        {
+                            "id": "assistant-id",
+                            "role": "assistant",
+                            "parts": [{"type": "text", "text": "synthetic answer"}],
+                        },
+                    ]
+                },
+                {"x-usage-input-tokens": "11", "x-usage-output-tokens": "12"},
+            )
 
     adapter = LangdockAdapter(
         live_gate=True,
         transport=MockTransport(),
         retries=1,
         conservative_cost_microunits_per_call=500,
-        spec=object(),
+        spec=ProviderSpec(
+            "langdock",
+            "a" * 64,
+            prompts.fingerprint(),
+            ("A",),
+            100,
+            1000,
+            max_attempts=2,
+        ),
     )
     response = adapter.run(
         request(history=(Turn(role="user", content="Vorheriger Kontext"),))
@@ -144,7 +173,11 @@ def test_langdock_mock_transport_request_and_retry_boundaries(
 
     assert response.answer == "synthetic answer"
     assert response.sources == ()
-    assert response.usage == BenchmarkUsage(tokens=23, cost_microunits=1000)
+    assert response.usage is not None
+    assert response.usage.tokens == 30
+    assert response.usage.cost_microunits == 1000
+    assert response.usage.physical_calls == 2
+    assert response.usage.latency_ms is not None
     assert len(calls) == 2
     assert calls[0]["url"] == "https://api.langdock.com/agent/v1/chat/completions"
     assert calls[0]["authorization"].startswith("Bearer ")
@@ -152,3 +185,216 @@ def test_langdock_mock_transport_request_and_retry_boundaries(
     assert calls[0]["payload"]["messages"][-1]["parts"][0]["text"] == (
         "Welche Kündigungsfrist gilt?"
     )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"messages": [{"role": "assistant", "content": "content variant"}]},
+        {
+            "id": "assistant-id",
+            "role": "assistant",
+            "parts": [{"type": "text", "text": "parts variant"}],
+        },
+    ],
+)
+def test_langdock_documented_response_forms_and_header_usage(
+    body, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LANGDOCK_SPEND_LIMIT_CONFIRMED", "1")
+    monkeypatch.setenv("LANGDOCK_SPEND_LIMIT_MICROUNITS", "100000")
+    monkeypatch.setenv("LANGDOCK_API_KEY", "not-a-real-key")
+
+    class MockTransport:
+        def post(self, *_args, **_kwargs):
+            return (
+                200,
+                body,
+                {"X-Usage-Input-Tokens": "5", "X-Usage-Output-Tokens": "7"},
+            )
+
+    adapter = LangdockAdapter(
+        live_gate=True,
+        agent_id="synthetic-agent",
+        transport=MockTransport(),
+        conservative_cost_microunits_per_call=10,
+        spec=ProviderSpec(
+            "langdock",
+            "a" * 64,
+            prompts.fingerprint(),
+            ("A",),
+            100,
+            30,
+            max_attempts=3,
+        ),
+    )
+    response = adapter.run(request())
+
+    assert response.answer in {"content variant", "parts variant"}
+    assert response.usage is not None
+    assert response.usage.tokens == 12
+    assert response.usage.cost_microunits == 10
+
+
+def test_langdock_missing_usage_headers_are_na_not_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class MockTransport:
+        def post(self, *_args, **_kwargs):
+            return (
+                200,
+                {"messages": [{"role": "assistant", "content": "answer"}]},
+                {},
+            )
+
+    monkeypatch.setenv("LANGDOCK_SPEND_LIMIT_CONFIRMED", "1")
+    monkeypatch.setenv("LANGDOCK_SPEND_LIMIT_MICROUNITS", "100000")
+    monkeypatch.setenv("LANGDOCK_API_KEY", "not-a-real-key")
+    adapter = LangdockAdapter(
+        live_gate=True,
+        agent_id="synthetic-agent",
+        transport=MockTransport(),
+        conservative_cost_microunits_per_call=10,
+        retries=0,
+        spec=ProviderSpec(
+            "langdock",
+            "a" * 64,
+            prompts.fingerprint(),
+            ("A",),
+            100,
+            10,
+            max_attempts=1,
+        ),
+    )
+
+    assert adapter.run(request()).usage is None
+
+
+@pytest.mark.parametrize(
+    ("timeout_seconds", "retries"),
+    [(0, 0), (301, 0), (10, -1), (10, 4), (10, True)],
+)
+def test_langdock_rejects_unbounded_timeout_and_retry_configuration(
+    timeout_seconds, retries
+) -> None:
+    with pytest.raises(ValueError):
+        LangdockAdapter(timeout_seconds=timeout_seconds, retries=retries)
+
+
+def test_langdock_rejects_retry_cost_not_covered_by_provider_spec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LANGDOCK_SPEND_LIMIT_CONFIRMED", "1")
+    monkeypatch.setenv("LANGDOCK_SPEND_LIMIT_MICROUNITS", "100000")
+    monkeypatch.setenv("LANGDOCK_API_KEY", "not-a-real-key")
+
+    class NoNetwork:
+        def post(self, *_args, **_kwargs):
+            raise AssertionError("must not call transport")
+
+    adapter = LangdockAdapter(
+        live_gate=True,
+        agent_id="synthetic-agent",
+        transport=NoNetwork(),
+        retries=1,
+        conservative_cost_microunits_per_call=500,
+        spec=ProviderSpec(
+            "langdock",
+            "a" * 64,
+            prompts.fingerprint(),
+            ("A",),
+            100,
+            500,
+            max_attempts=1,
+        ),
+    )
+    with pytest.raises(AdapterNotSupportedError, match="does not bound"):
+        adapter.run(request())
+
+
+def test_url_transport_does_not_follow_redirects_or_forward_authorization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = []
+
+    class NoRedirectOpener:
+        def open(self, req, timeout):
+            seen.append((req.full_url, req.get_header("Authorization"), timeout))
+            raise HTTPError(
+                req.full_url,
+                302,
+                "redirect",
+                {"Location": "https://evil.invalid/collect"},
+                None,
+            )
+
+    monkeypatch.setattr(
+        "legal_rag_chatbot.evaluation.benchmark_adapters.build_opener",
+        lambda *_handlers: NoRedirectOpener(),
+    )
+    with pytest.raises(BenchmarkAdapterError, match="redirects are not followed"):
+        UrlLibTransport().post(
+            "https://api.langdock.com/agent/v1/chat/completions",
+            headers={"Authorization": "******"},
+            payload={},
+            timeout_seconds=1,
+        )
+    assert seen == [
+        (
+            "https://api.langdock.com/agent/v1/chat/completions",
+            "******",
+            1,
+        )
+    ]
+
+
+def test_knowledge_search_is_separate_and_maps_only_confirmed_document_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LANGDOCK_SPEND_LIMIT_CONFIRMED", "1")
+    monkeypatch.setenv("LANGDOCK_SPEND_LIMIT_MICROUNITS", "100000")
+    monkeypatch.setenv("LANGDOCK_API_KEY", "not-a-real-key")
+
+    class MockTransport:
+        def post(self, url, *, headers, payload, timeout_seconds):
+            assert url == "https://api.langdock.com/knowledge/search"
+            assert payload == {"query": "synthetic query"}
+            assert headers["Authorization"].startswith("Bearer ")
+            return (
+                200,
+                {
+                    "results": [
+                        {
+                            "id": "chunk-1",
+                            "text": "Synthetic text",
+                            "similarity": 0.91,
+                            "subsource": "file",
+                            "subname": "Synthetic file",
+                            "url": "https://example.invalid/source",
+                            "index": 0,
+                        }
+                    ]
+                },
+                {},
+            )
+
+    unconfirmed = LangdockAdapter(
+        live_gate=True,
+        transport=MockTransport(),
+        knowledge_search_enabled=True,
+        knowledge_search_cost_microunits_per_call=10,
+    ).knowledge_search("synthetic query")
+    confirmed = LangdockAdapter(
+        live_gate=True,
+        transport=MockTransport(),
+        knowledge_search_enabled=True,
+        knowledge_search_cost_microunits_per_call=10,
+        knowledge_id_to_document={"chunk-1": "SYN-DOC-1"},
+        confirmed_knowledge_manifest=True,
+    ).knowledge_search("synthetic query")
+
+    assert unconfirmed.hits[0].document_id is None
+    assert unconfirmed.hits[0].chunk_id == "chunk-1"
+    assert confirmed.hits[0].document_id == "SYN-DOC-1"
+    assert confirmed.estimated_cost_microunits == 10
+    assert confirmed.physical_calls == 1

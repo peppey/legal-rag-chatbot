@@ -44,6 +44,7 @@ class ProviderSpec:
     groups: tuple[str, ...]
     max_tokens: int
     max_cost_microunits: int
+    max_attempts: int = 1
 
 
 class Provider(Protocol):
@@ -283,11 +284,14 @@ def _valid_result(
     usage = result["usage"]
     if (
         not isinstance(usage, dict)
-        or set(usage) != {"tokens", "cost_microunits"}
+        or set(usage) != {"tokens", "cost_microunits", "physical_calls", "latency_ms"}
         or not _nonnegative(usage["tokens"])
         or not _nonnegative(usage["cost_microunits"])
+        or not _positive(usage["physical_calls"])
+        or (usage["latency_ms"] is not None and not _nonnegative(usage["latency_ms"]))
         or usage["tokens"] > spec.max_tokens
         or usage["cost_microunits"] > spec.max_cost_microunits
+        or usage["physical_calls"] > spec.max_attempts
     ):
         return False
     sources = result["sources"]
@@ -335,10 +339,26 @@ def run_benchmark(
             or sorted(s.groups) != binding["groups"]
             or not _positive(s.max_tokens)
             or not _positive(s.max_cost_microunits)
+            or not _positive(s.max_attempts)
             for s in specs
         )
     ):
         raise BenchmarkError("Invalid or unbounded adapter")
+    if any(s.identity.lower().startswith("langdock") for s in specs):
+        if os.environ.get("LANGDOCK_SPEND_LIMIT_CONFIRMED") != "1":
+            raise BenchmarkError(
+                "Langdock requires a confirmed provider-side spend limit."
+            )
+        try:
+            provider_spend_limit = int(os.environ["LANGDOCK_SPEND_LIMIT_MICROUNITS"])
+        except (KeyError, ValueError):
+            raise BenchmarkError(
+                "Langdock requires a provider-side spend limit."
+            ) from None
+        if provider_spend_limit < config.max_cost_microunits:
+            raise BenchmarkError(
+                "The configured run ceiling exceeds the provider-side spend limit."
+            )
     from legal_rag_chatbot.evaluation.benchmark_adapters import (
         BenchmarkRequest,
         BenchmarkResponse,
@@ -351,7 +371,7 @@ def run_benchmark(
     binding["output_parent"] = str(
         _outside_repo(config.output).parent if resume else _outside_repo(config.output)
     )
-    call_count = len(payloads) * config.repetitions * 2
+    call_count = len(payloads) * config.repetitions * sum(s.max_attempts for s in specs)
     if (
         call_count > config.max_calls
         or len(payloads) * config.repetitions * sum(s.max_tokens for s in specs)

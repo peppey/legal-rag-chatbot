@@ -112,11 +112,13 @@ def test_missing_judge_arms_have_explicit_status_only_records() -> None:
     assert by_arm["A"] == {
         "blind_case_id": blind_id,
         "arm": "A",
+        "repetition": 0,
         "status": "missing_request",
     }
     assert by_arm["B"] == {
         "blind_case_id": blind_id,
         "arm": "B",
+        "repetition": 0,
         "status": "missing_response",
     }
 

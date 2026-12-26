@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Mapping, Protocol, Sequence
+from typing import Callable, Mapping, Protocol, Sequence
 
 from legal_rag_chatbot import prompts
 from legal_rag_chatbot.access import access_for_roles
@@ -19,6 +20,7 @@ from legal_rag_chatbot.evaluation.benchmark_metrics import (
     create_blind_benchmark,
     create_judge_records,
     numeric_date_checks,
+    paired_bootstrap,
 )
 from legal_rag_chatbot.evaluation.benchmark_runner import (
     BenchmarkConfig,
@@ -59,6 +61,83 @@ class DeterministicMockJudge:
             "abstained": False,
             "human_review": "pending",
         }
+
+
+class AnswerEvalJudgeAdapter:
+    """Independently injectable wrapper around the existing answer_eval judge."""
+
+    def __init__(
+        self,
+        *,
+        live_gate: bool = False,
+        external_consent: bool = False,
+        client: object | None = None,
+        judge_fn: Callable[..., object] | None = None,
+        cost_ceiling_microunits_per_call: int | None = None,
+    ) -> None:
+        self.live_gate = live_gate
+        self.external_consent = external_consent
+        self.client = client
+        self.judge_fn = judge_fn
+        self.cost_ceiling_microunits_per_call = cost_ceiling_microunits_per_call
+
+    def judge(self, record: Mapping[str, object]) -> dict:
+        if not self.live_gate or not self.external_consent:
+            raise BenchmarkError(
+                "External judge calls require a separately opened live gate and consent."
+            )
+        if (
+            not isinstance(self.cost_ceiling_microunits_per_call, int)
+            or self.cost_ceiling_microunits_per_call < 1
+        ):
+            raise BenchmarkError(
+                "A judge cost ceiling is required before external calls."
+            )
+        from legal_rag_chatbot.evaluation import answer_eval
+        from legal_rag_chatbot.llm.chat import Answer, Source
+
+        if self.client is None:
+            from google import genai
+
+            self.client = genai.Client(
+                vertexai=True,
+                project=answer_eval.PROJECT_ID,
+                location=answer_eval.JUDGE_LOCATION,
+            )
+        judge_fn = self.judge_fn or answer_eval.judge
+        sources: list[Source] = []
+        for source in record.get("sources", []):
+            citation = source.get("citation")
+            match = re.fullmatch(r"\[(\d+)\]", citation or "")
+            if match is None:
+                continue
+            sources.append(
+                Source(
+                    number=int(match.group(1)),
+                    document_id=None,
+                    source_uri=None,
+                    text=str(source.get("text", "")),
+                )
+            )
+        question = {
+            "question": str(record.get("question", "")),
+            "reference_answer": str(record.get("reference_answer", "")),
+            "category": (
+                "nicht_im_korpus"
+                if record.get("unanswerable")
+                else str(record.get("category", ""))
+            ),
+        }
+        answer = Answer(text=str(record.get("answer", "")), sources=sources)
+        try:
+            judgement = judge_fn(self.client, question, answer)
+        except Exception:
+            raise BenchmarkError("External judge call failed.") from None
+        if hasattr(judgement, "model_dump"):
+            return judgement.model_dump()
+        if isinstance(judgement, dict):
+            return judgement
+        raise BenchmarkError("External judge returned an invalid judgment.")
 
 
 class MockProvider:
@@ -123,19 +202,9 @@ def run_mock_pipeline(
     resume: bool = False,
 ) -> Path:
     """Run a completely offline synthetic two-provider A/B benchmark."""
-    if config.repetitions != 1:
-        raise BenchmarkError(
-            "The offline mock pipeline currently supports exactly one repetition."
-        )
     dataset = json.loads(config.dataset.read_text(encoding="utf-8"))
-    cases = dataset["questions"][: config.max_questions]
     manifest = json.loads(config.corpus_manifest.read_text(encoding="utf-8"))
-    blind_requests, private_mapping = create_blind_benchmark(
-        cases,
-        ("mock-alpha", "mock-beta"),
-        config.seed,
-    )
-
+    cases = dataset["questions"][: config.max_questions]
     access = access_for_roles("benchmark", config.roles)
     providers = (
         MockProvider(
@@ -151,13 +220,57 @@ def run_mock_pipeline(
             "Beta",
         ),
     )
+    return run_provider_pipeline(
+        config,
+        cases,
+        providers,
+        ("mock-alpha", "mock-beta"),
+        judge=judge or DeterministicMockJudge(),
+        judge_name=judge_name,
+        resume=resume,
+        mock=True,
+    )
+
+
+def run_provider_pipeline(
+    config: BenchmarkConfig,
+    cases: Sequence[Mapping[str, object]],
+    providers: tuple[object, object],
+    provider_names: tuple[str, str],
+    *,
+    judge: MockJudge,
+    judge_name: str,
+    resume: bool = False,
+    mock: bool = False,
+) -> Path:
+    """Run answer adapters, blinded judging and the common private report pipeline."""
+    if isinstance(judge, AnswerEvalJudgeAdapter) and (
+        not judge.live_gate
+        or not judge.external_consent
+        or not isinstance(judge.cost_ceiling_microunits_per_call, int)
+        or judge.cost_ceiling_microunits_per_call < 1
+    ):
+        raise BenchmarkError("Judge authorization and budget are not complete.")
+    maximum_judge_calls = len(cases) * 2 * config.repetitions
+    if isinstance(judge, AnswerEvalJudgeAdapter):
+        judge_total_cost = maximum_judge_calls * judge.cost_ceiling_microunits_per_call
+        if judge_total_cost > config.max_cost_microunits:
+            raise BenchmarkError(
+                "Judge cost ceiling exceeds the configured total budget."
+            )
+    blind_requests, private_mapping = create_blind_benchmark(
+        cases,
+        provider_names,
+        config.seed,
+        repetitions=config.repetitions,
+    )
+
     output = run_benchmark(config, providers, resume=resume)
     checkpoint = json.loads((output / "checkpoint.json").read_text(encoding="utf-8"))
     results = checkpoint["state"]["results"]
 
     id_to_case = {str(case["id"]): case for case in cases if "id" in case}
     blind_responses: list[dict] = []
-    seen_blind_arms: set[tuple[str, str]] = set()
     for result in results:
         if result["status"] != "ok":
             continue
@@ -174,7 +287,7 @@ def run_mock_pipeline(
         )
         if blind_id is None:
             continue
-        system_name = ("mock-alpha", "mock-beta")[int(result["provider"])]
+        system_name = provider_names[int(result["provider"])]
         arm = next(
             (
                 arm
@@ -185,14 +298,11 @@ def run_mock_pipeline(
         )
         if arm is None:
             continue
-        key = (blind_id, arm)
-        if key in seen_blind_arms:
-            continue
-        seen_blind_arms.add(key)
         blind_responses.append(
             {
                 "blind_case_id": blind_id,
                 "arm": arm,
+                "repetition": int(result["repetition"]),
                 "status": "ok",
                 "answer": result["answer"],
                 "sources": [
@@ -213,21 +323,30 @@ def run_mock_pipeline(
             for index, case in enumerate(cases)
         ],
         private_mapping,
+        repetitions=config.repetitions,
     )
-    selected_judge = judge or DeterministicMockJudge()
     judged: list[dict] = []
     for record in judge_records:
         if record["status"] != "complete":
             judged.append(record)
             continue
-        verdict = selected_judge.judge(record)
+        verdict = judge.judge(record)
         judged.append({**record, **verdict})
 
     by_category: dict[str, list[dict]] = defaultdict(list)
     by_difficulty: dict[str, list[dict]] = defaultdict(list)
+    paired: dict[tuple[str, int], dict[str, dict]] = defaultdict(dict)
     for record in judged:
         if record["status"] == "complete":
             blind_id = record["blind_case_id"]
+            score = {"richtig": 1.0, "teilweise": 0.5, "falsch": 0.0}.get(
+                record.get("correctness")
+            )
+            if score is not None:
+                paired[(blind_id, int(record["repetition"]))][record["arm"]] = {
+                    "case_id": f"{blind_id}:{record['repetition']}",
+                    "score": score,
+                }
             case_id = private_mapping[blind_id]["case_id"]
             case = id_to_case.get(case_id)
             if case is None:
@@ -240,14 +359,23 @@ def run_mock_pipeline(
                 by_category[str(case.get("category", "unknown"))].append(record)
                 by_difficulty[str(case.get("difficulty", "unknown"))].append(record)
 
+    scores_a = [pair["A"] for pair in paired.values() if "A" in pair and "B" in pair]
+    scores_b = [pair["B"] for pair in paired.values() if "A" in pair and "B" in pair]
     report = {
-        "kind": "offline_mock_benchmark",
+        "kind": "offline_mock_benchmark" if mock else "private_benchmark",
         "phase": config.phase,
         "seed": config.seed,
         "provider_count": 2,
         "judge": judge_name,
         "human_review": "required",
         "overall": _aggregate(judged),
+        "paired_correctness_a_minus_b": paired_bootstrap(
+            scores_a,
+            scores_b,
+            "score",
+            seed=config.seed,
+            resamples=1000,
+        ),
         "by_category": {
             name: _aggregate(records) for name, records in sorted(by_category.items())
         },
@@ -256,16 +384,16 @@ def run_mock_pipeline(
         },
         "gold_leaked_to_answer_providers": False,
         "caveat": (
-            "Offline synthetic demonstration only. No Langdock or local live "
-            "provider was invoked."
+            "Offline synthetic demonstration only; no external calls were made."
+            if mock
+            else "Private benchmark; verify provider-specific limits and external approvals."
         ),
         "missing_and_error_denominator": len(judged),
     }
     os.chmod(output, 0o700)
     mapping_path = output / "private-mapping.json"
     mapping_path.write_text(
-        json.dumps(private_mapping, ensure_ascii=False),
-        encoding="utf-8",
+        json.dumps(private_mapping, ensure_ascii=False), encoding="utf-8"
     )
     os.chmod(mapping_path, 0o600)
     report_path = output / "report.json"
