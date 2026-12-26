@@ -152,7 +152,7 @@ The RAG corpus is built from the OCR text, so the retrieval and answer evaluatio
 
 ## Evaluation
 
-[retrieval_eval.json](data/evaluation/retrieval_eval.json) holds 77 questions in nine categories (for example legal assessment, calculations, deadlines, multi-case questions and questions that the corpus cannot answer). Each question lists the relevant documents with a relevance grade from 1 to 3 and a reference answer.
+[retrieval_eval.json](data/evaluation/retrieval_eval.json) holds 84 questions in ten categories (for example legal assessment, calculations, deadlines, multi-case questions and questions that the corpus cannot answer). Each question lists the relevant documents with a relevance grade from 1 to 3 and a reference answer. It is a public development/validation set, not an independent final test.
 
 **Retrieval** (Recall, Precision, Hit rate, MRR, nDCG at several cutoffs; chunks are mapped back to documents):
 
@@ -173,6 +173,16 @@ uv run python -m legal_rag_chatbot.scripts.evaluate_answers --calibration data/e
 In `rerank` mode, answer evaluations pass the retrieved excerpts to the judge and include them in the report so grounding and citation decisions can be audited. The `grounded` mode currently returns no source metadata to the evaluator, so grounding and citation accuracy are marked as not assessable there. The small, manually labeled calibration set checks judge agreement on supported, incomplete, unsupported and abstained answers; it is a consistency check, not a substitute for legal review.
 
 Both evaluation scripts accept `--limit N` for a quick run, `--workers` and `--output` for the report path (default: `data/evaluation/results/`). The relevance labels belong to specific document contents. If you change the documents substantially, review the labels and re-import the corpus before comparing results with older reports.
+
+### Independent comparison protocol
+
+Use the public development set to calibrate the judge and tune both systems with equal budgets. Independent authors and reviewers must prepare the final hold-out privately; do not put it, its labels, questions, answers or reports in this repository, CI, logs or shared artifacts. The older evaluation scripts above print and store question-level results and are not suitable for private hold-out runs.
+
+Before any final run, freeze the corpus, prompt versions, configuration, judge and analysis plan. Confirm identical synthetic documents, access rights, questions and fixed conversation histories for both systems. Document model, region, retrieval and budget settings and any provider differences that cannot be controlled. Uploading documents to an external service is a separate manual step requiring explicit authorization; do not upload the hold-out dataset or labels. Answering a private question with an external provider necessarily discloses that question and history to it; do not run without explicit authorization for that disclosure, provider and judge calls, and costs.
+
+Judge randomized, anonymized answers with the same criteria and normalized source format, and keep the provider mapping separately and privately. Report unavailable citations and internal retrieval rankings as unavailable, not zero; a separate knowledge search is not the agent's internal retrieval. Report denominators, paired uncertainty and missing results, and have a human legally review the findings. Never tune prompts after viewing the final hold-out.
+
+A real Langdock comparison additionally requires access to the current official Agent API and Knowledge Folder API specifications, an authorized agent and knowledge folder configured for the same corpus and permissions, credentials supplied outside the repository, and verification of provider-side model settings, billing and rate limits. The published corpus hash alone cannot verify what has actually been indexed remotely.
 
 ### Prompt injection
 
