@@ -419,7 +419,5 @@ def test_cli_live_gate_fails_before_any_provider_call(setup_run, capsys) -> None
     ]
 
     assert runner.main(args) == 1
-    assert (
-        "Live execution is blocked before any provider call" in capsys.readouterr().err
-    )
+    assert "explicit data, corpus, role, model" in capsys.readouterr().err
     assert not list(config.output.glob("benchmark-*"))

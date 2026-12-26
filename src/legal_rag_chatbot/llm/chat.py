@@ -154,7 +154,11 @@ class RouteDecision(BaseModel):
 
 
 def decide_route(
-    question: str, history: "Sequence[Turn]", upload_names: Sequence[str]
+    question: str,
+    history: "Sequence[Turn]",
+    upload_names: Sequence[str],
+    *,
+    benchmark_context=None,
 ) -> tuple[str, Route]:
     """One model call that picks the route and rewrites follow-up questions.
 
@@ -166,20 +170,41 @@ def decide_route(
         parts.append(f"Gesprächsverlauf:\n{_transcript(turns)}")
     parts.append(f"Letzte Frage: {question}")
     try:
-        response = genai_client().models.generate_content(
-            model=MODEL,
-            contents="\n\n".join(parts),
-            config=types.GenerateContentConfig(
-                system_instruction=ROUTE_PROMPT,
-                temperature=0,
-                response_mime_type="application/json",
-                response_schema=RouteDecision,
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
+        client = (
+            benchmark_context.genai_client
+            if benchmark_context is not None
+            else genai_client()
+        )
+        call_config = types.GenerateContentConfig(
+            system_instruction=ROUTE_PROMPT,
+            temperature=0,
+            response_mime_type="application/json",
+            response_schema=RouteDecision,
+            thinking_config=types.ThinkingConfig(thinking_budget=0),
+            max_output_tokens=(
+                benchmark_context.max_output_tokens
+                if benchmark_context is not None
+                else None
             ),
+        )
+
+        def invoke(_timeout):
+            return client.models.generate_content(
+                model=MODEL,
+                contents="\n\n".join(parts),
+                config=call_config,
+            )
+
+        response = (
+            benchmark_context.call("route", invoke)
+            if benchmark_context is not None
+            else invoke(None)
         )
         decision = response.parsed
         route = Route(decision.route)
     except Exception:
+        if benchmark_context is not None:
+            raise
         logger.exception("Routing failed, searching all sources")
         return question, Route.BOTH
     rewrite = bool(turns) and REWRITE_FOLLOW_UPS and needs_rewrite(question)
@@ -192,10 +217,15 @@ def resolve_route(
     uploaded_document_ids: Sequence[str],
     search_mode: SearchMode,
     access: Access,
+    *,
+    benchmark_context=None,
 ) -> tuple[str, Route]:
     """Standalone question and route for a chat message."""
     if search_mode != "auto":
-        return standalone_question(question, history), Route(search_mode)
+        return (
+            standalone_question(question, history, benchmark_context=benchmark_context),
+            Route(search_mode),
+        )
     route = heuristic_route(question, bool(uploaded_document_ids))
     if route is None:
         names = [
@@ -203,10 +233,15 @@ def resolve_route(
             for i in uploaded_document_ids
             if (d := session.store.get(i, access.user_id))
         ]
-        return decide_route(question, history, names)
+        return decide_route(
+            question, history, names, benchmark_context=benchmark_context
+        )
     if route is Route.NONE:
         return question, route
-    return standalone_question(question, history), route
+    return (
+        standalone_question(question, history, benchmark_context=benchmark_context),
+        route,
+    )
 
 
 @dataclass
@@ -249,6 +284,7 @@ class PreparedAnswer:
     contents: str
     route: Route = Route.CORPUS
     thinking: bool = False
+    max_output_tokens: int | None = None
 
     @property
     def config(self) -> types.GenerateContentConfig:
@@ -256,6 +292,7 @@ class PreparedAnswer:
         return types.GenerateContentConfig(
             system_instruction=self.system_prompt,
             thinking_config=types.ThinkingConfig(thinking_budget=budget),
+            max_output_tokens=self.max_output_tokens,
         )
 
 
@@ -270,19 +307,40 @@ def _transcript(turns: Sequence[Turn]) -> str:
     )
 
 
-def standalone_question(question: str, history: Sequence[Turn]) -> str:
+def standalone_question(
+    question: str, history: Sequence[Turn], *, benchmark_context=None
+) -> str:
     """Rewrite a follow-up question so that it is understandable without the chat history."""
     turns = history[-HISTORY_TURNS:]
     if not REWRITE_FOLLOW_UPS or not turns or not needs_rewrite(question):
         return question
-    response = genai_client().models.generate_content(
-        model=MODEL,
-        contents=f"Gesprächsverlauf:\n{_transcript(turns)}\n\nLetzte Frage: {question}",
-        config=types.GenerateContentConfig(
-            system_instruction=REWRITE_PROMPT,
-            temperature=0,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
+    client = (
+        benchmark_context.genai_client
+        if benchmark_context is not None
+        else genai_client()
+    )
+    call_config = types.GenerateContentConfig(
+        system_instruction=REWRITE_PROMPT,
+        temperature=0,
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
+        max_output_tokens=(
+            benchmark_context.max_output_tokens
+            if benchmark_context is not None
+            else None
         ),
+    )
+
+    def invoke(_timeout):
+        return client.models.generate_content(
+            model=MODEL,
+            contents=f"Gesprächsverlauf:\n{_transcript(turns)}\n\nLetzte Frage: {question}",
+            config=call_config,
+        )
+
+    response = (
+        benchmark_context.call("rewrite", invoke)
+        if benchmark_context is not None
+        else invoke(None)
     )
     return (response.text or "").strip() or question
 
@@ -297,6 +355,7 @@ def prepare_answer(
     thinking: bool = False,
     *,
     access: Access,
+    benchmark_context=None,
 ) -> PreparedAnswer:
     """Retrieve and rerank retrieve_k chunks and collect the best context_k as excerpts.
 
@@ -307,7 +366,12 @@ def prepare_answer(
     The route (see resolve_route) decides which of the two searches run at all.
     """
     question, route = resolve_route(
-        question, history, uploaded_document_ids, search_mode, access
+        question,
+        history,
+        uploaded_document_ids,
+        search_mode,
+        access,
+        benchmark_context=benchmark_context,
     )
     logger.info("Answering with route %s", route.value)
     if route is Route.NONE:
@@ -330,6 +394,7 @@ def prepare_answer(
                 ranker="service",
                 ranker_model=RANKER_MODEL,
                 groups=access.groups,
+                benchmark_context=benchmark_context,
             )
 
         corpus_search = start_corpus_search() if search_corpus else None
@@ -382,6 +447,11 @@ def prepare_answer(
         contents=f"{wrap(DOCUMENTS_TAG, excerpts)}\n\nFrage: {question}",
         route=route,
         thinking=thinking,
+        max_output_tokens=(
+            benchmark_context.max_output_tokens
+            if benchmark_context is not None
+            else None
+        ),
     )
 
 
@@ -395,6 +465,7 @@ def answer_with_sources(
     thinking: bool = False,
     *,
     access: Access,
+    benchmark_context=None,
 ) -> Answer:
     """Retrieve and rerank retrieve_k chunks, then answer from the best context_k."""
     prepared = prepare_answer(
@@ -406,9 +477,23 @@ def answer_with_sources(
         search_mode,
         thinking,
         access=access,
+        benchmark_context=benchmark_context,
     )
-    response = genai_client().models.generate_content(
-        model=MODEL, contents=prepared.contents, config=prepared.config
+    client = (
+        benchmark_context.genai_client
+        if benchmark_context is not None
+        else genai_client()
+    )
+
+    def invoke(_timeout):
+        return client.models.generate_content(
+            model=MODEL, contents=prepared.contents, config=prepared.config
+        )
+
+    response = (
+        benchmark_context.call("answer", invoke)
+        if benchmark_context is not None
+        else invoke(None)
     )
     return Answer(text=response.text or "", sources=prepared.sources)
 

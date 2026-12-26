@@ -74,12 +74,14 @@ class AnswerEvalJudgeAdapter:
         client: object | None = None,
         judge_fn: Callable[..., object] | None = None,
         cost_ceiling_microunits_per_call: int | None = None,
+        timeout_seconds: float = 30.0,
     ) -> None:
         self.live_gate = live_gate
         self.external_consent = external_consent
         self.client = client
         self.judge_fn = judge_fn
         self.cost_ceiling_microunits_per_call = cost_ceiling_microunits_per_call
+        self.timeout_seconds = timeout_seconds
 
     def judge(self, record: Mapping[str, object]) -> dict:
         if not self.live_gate or not self.external_consent:
@@ -98,11 +100,16 @@ class AnswerEvalJudgeAdapter:
 
         if self.client is None:
             from google import genai
+            from google.genai import types
 
             self.client = genai.Client(
                 vertexai=True,
                 project=answer_eval.PROJECT_ID,
                 location=answer_eval.JUDGE_LOCATION,
+                http_options=types.HttpOptions(
+                    timeout=round(self.timeout_seconds * 1000),
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
             )
         judge_fn = self.judge_fn or answer_eval.judge
         sources: list[Source] = []

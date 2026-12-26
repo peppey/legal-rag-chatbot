@@ -88,14 +88,21 @@ class KnowledgeSearchResult:
 
 @dataclass(frozen=True)
 class BenchmarkUsage:
-    tokens: int
+    tokens: int | None
     cost_microunits: int
     physical_calls: int = 1
     latency_ms: int | None = None
+    reserved_tokens: int | None = None
+    operations: tuple[str, ...] = ()
+    unavailable_operations: tuple[str, ...] = ()
+    not_applicable_operations: tuple[str, ...] = ()
+    cost_basis: str = "reported"
 
     def __post_init__(self) -> None:
-        if type(self.tokens) is not int or self.tokens < 0:
-            raise ValueError("tokens must be a non-negative integer.")
+        if self.tokens is not None and (
+            type(self.tokens) is not int or self.tokens < 0
+        ):
+            raise ValueError("tokens must be a non-negative integer or None.")
         if type(self.cost_microunits) is not int or self.cost_microunits < 0:
             raise ValueError("cost_microunits must be a non-negative integer.")
         if type(self.physical_calls) is not int or self.physical_calls < 1:
@@ -104,6 +111,22 @@ class BenchmarkUsage:
             type(self.latency_ms) is not int or self.latency_ms < 0
         ):
             raise ValueError("latency_ms must be a non-negative integer or None.")
+        if self.reserved_tokens is not None and (
+            type(self.reserved_tokens) is not int or self.reserved_tokens < 0
+        ):
+            raise ValueError("reserved_tokens must be non-negative or None.")
+        if any(
+            not isinstance(values, tuple)
+            or any(not isinstance(value, str) for value in values)
+            for values in (
+                self.operations,
+                self.unavailable_operations,
+                self.not_applicable_operations,
+            )
+        ):
+            raise ValueError("Usage operation details must be tuples of strings.")
+        if not isinstance(self.cost_basis, str) or not self.cost_basis:
+            raise ValueError("cost_basis must describe how cost was obtained.")
 
 
 @dataclass(frozen=True)
@@ -183,11 +206,14 @@ class LocalRagAdapter:
         live_gate: bool = False,
         answer_fn: Callable[..., object] | None = None,
         usage_fn: Callable[[object], BenchmarkUsage] | None = None,
+        benchmark_call_fn: Callable[[BenchmarkRequest], BenchmarkResponse]
+        | None = None,
         spec: object | None = None,
     ) -> None:
         self.live_gate = live_gate
         self.answer_fn = answer_fn
         self.usage_fn = usage_fn
+        self.benchmark_call_fn = benchmark_call_fn
         self.spec = spec
 
     def run(self, request: BenchmarkRequest) -> BenchmarkResponse:
@@ -198,6 +224,16 @@ class LocalRagAdapter:
                 "Local RAG live execution is disabled. Pass live_gate=True and "
                 "provide measured usage only after explicit authorization."
             )
+        if self.benchmark_call_fn is not None:
+            try:
+                response = self.benchmark_call_fn(request)
+            except Exception:
+                raise BenchmarkAdapterError(
+                    "Local RAG benchmark request failed."
+                ) from None
+            if not isinstance(response, BenchmarkResponse):
+                raise BenchmarkAdapterError("Local RAG returned an invalid response.")
+            return response
         if self.answer_fn is None or self.usage_fn is None or self.spec is None:
             raise AdapterNotSupportedError(
                 "Local RAG requires an answer function, usage function and ProviderSpec."
@@ -507,6 +543,7 @@ class LangdockAdapter:
                 ),
                 physical_calls=len(usage_header_values),
                 latency_ms=round((time.perf_counter() - started_at) * 1000),
+                cost_basis="conservative_estimate",
             )
         return BenchmarkResponse(
             answer=answer,

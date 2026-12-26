@@ -17,7 +17,7 @@ import stat
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 
 from legal_rag_chatbot import prompts
 from legal_rag_chatbot.access import access_for_roles, load_policy
@@ -285,15 +285,46 @@ def _valid_result(
     usage = result["usage"]
     if (
         not isinstance(usage, dict)
-        or set(usage) != {"tokens", "cost_microunits", "physical_calls", "latency_ms"}
-        or not _nonnegative(usage["tokens"])
+        or set(usage)
+        != {
+            "tokens",
+            "cost_microunits",
+            "physical_calls",
+            "latency_ms",
+            "reserved_tokens",
+            "operations",
+            "unavailable_operations",
+            "not_applicable_operations",
+            "cost_basis",
+        }
+        or (usage["tokens"] is not None and not _nonnegative(usage["tokens"]))
+        or (
+            usage["reserved_tokens"] is not None
+            and not _nonnegative(usage["reserved_tokens"])
+        )
         or not _nonnegative(usage["cost_microunits"])
         or not _positive(usage["physical_calls"])
         or (usage["latency_ms"] is not None and not _nonnegative(usage["latency_ms"]))
-        or usage["tokens"] > spec.max_tokens
+        or (usage["tokens"] is not None and usage["tokens"] > spec.max_tokens)
+        or (
+            usage["reserved_tokens"] is not None
+            and usage["reserved_tokens"] > spec.max_tokens
+        )
         or usage["cost_microunits"] > spec.max_cost_microunits
         or usage["physical_calls"] > spec.max_attempts
     ):
+        return False
+    if any(
+        not isinstance(usage[key], list)
+        or any(not isinstance(value, str) for value in usage[key])
+        for key in (
+            "operations",
+            "unavailable_operations",
+            "not_applicable_operations",
+        )
+    ):
+        return False
+    if not isinstance(usage["cost_basis"], str) or not usage["cost_basis"]:
         return False
     sources = result["sources"]
     if not isinstance(sources, list):
@@ -456,9 +487,16 @@ def run_benchmark(
                     not isinstance(response.answer, str)
                     or not isinstance(response.sources, tuple)
                     or not isinstance(usage, BenchmarkUsage)
-                    or not _nonnegative(usage.tokens)
+                    or (usage.tokens is not None and not _nonnegative(usage.tokens))
                     or not _nonnegative(usage.cost_microunits)
-                    or usage.tokens > spec.max_tokens
+                    or (usage.tokens is not None and usage.tokens > spec.max_tokens)
+                    or (
+                        usage.reserved_tokens is not None
+                        and (
+                            not _nonnegative(usage.reserved_tokens)
+                            or usage.reserved_tokens > spec.max_tokens
+                        )
+                    )
                     or usage.cost_microunits > spec.max_cost_microunits
                 ):
                     raise ValueError
@@ -523,7 +561,11 @@ def run_benchmark(
         os.close(lock_fd)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    provider_factory: Callable[..., object] | None = None,
+) -> int:
     parser = argparse.ArgumentParser(
         description="Validate a private benchmark configuration"
     )
@@ -557,6 +599,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Resume an existing mock or live benchmark checkpoint.",
     )
+    parser.add_argument("--external-question-consent", action="store_true")
+    parser.add_argument("--confirm-corpus-binding", action="store_true")
+    parser.add_argument("--confirm-role-binding", action="store_true")
+    parser.add_argument("--confirm-model-binding", action="store_true")
+    parser.add_argument("--confirm-dedicated-provider-scope", action="store_true")
+    parser.add_argument("--confirm-provider-spend-limit", action="store_true")
+    parser.add_argument("--external-judge-consent", action="store_true")
     args = parser.parse_args(argv)
     config = BenchmarkConfig(
         args.dataset,
@@ -590,13 +639,56 @@ def main(argv: list[str] | None = None) -> int:
             run_mock_pipeline(config, resume=args.resume)
             return 0
         if args.live_gate:
-            raise BenchmarkError(
-                "Live execution is blocked before any provider call: this CLI cannot "
-                "measure every local RAG/Vertex operation and retry or enforce a "
-                "complete provider-side budget. A configured provider factory, "
-                "verified corpus/access bindings, provider spend limits, and explicit "
-                "approval are still required."
+            from legal_rag_chatbot.evaluation.benchmark_factory import (
+                BenchmarkAuthorization,
             )
+
+            authorization = BenchmarkAuthorization(
+                live_gate=True,
+                external_question_consent=args.external_question_consent,
+                corpus_binding_confirmed=args.confirm_corpus_binding,
+                role_binding_confirmed=args.confirm_role_binding,
+                model_binding_confirmed=args.confirm_model_binding,
+                dedicated_provider_scope_confirmed=args.confirm_dedicated_provider_scope,
+                provider_spend_limit_confirmed=args.confirm_provider_spend_limit,
+                external_judge_consent=args.external_judge_consent,
+            )
+            if not all(
+                (
+                    authorization.external_question_consent,
+                    authorization.corpus_binding_confirmed,
+                    authorization.role_binding_confirmed,
+                    authorization.model_binding_confirmed,
+                    authorization.dedicated_provider_scope_confirmed,
+                    authorization.provider_spend_limit_confirmed,
+                    authorization.external_judge_consent,
+                )
+            ):
+                raise BenchmarkError(
+                    "Live execution is blocked: explicit data, corpus, role, model, "
+                    "provider-scope, spend-limit and judge approvals are required."
+                )
+            if provider_factory is None:
+                raise BenchmarkError(
+                    "Live execution remains disabled in the standalone CLI; "
+                    "an explicitly injected and authorized provider factory is required."
+                )
+            factory_result = provider_factory(config, authorization)
+            dataset = json.loads(config.dataset.read_text(encoding="utf-8"))
+            from legal_rag_chatbot.evaluation.benchmark_pipeline import (
+                run_provider_pipeline,
+            )
+
+            run_provider_pipeline(
+                config,
+                dataset["questions"][: config.max_questions],
+                factory_result.providers,
+                factory_result.provider_names,
+                judge=factory_result.judge,
+                judge_name=factory_result.judge_name,
+                resume=args.resume,
+            )
+            return 0
         raise BenchmarkError(
             "Select --mock-demo for the offline pipeline or --dry-run to validate inputs."
         )
@@ -605,6 +697,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except OSError:
         print("Benchmark input/output failed.", file=sys.stderr)
+        return 1
+    except Exception:
+        print("Benchmark execution failed; details suppressed.", file=sys.stderr)
         return 1
 
 
