@@ -314,6 +314,48 @@ def test_mock_pipeline_bootstraps_repetitions_at_case_level(setup_run) -> None:
     assert report["paired_correctness_a_minus_b"]["n"] == 2
 
 
+def test_terminal_provider_error_is_reported_with_stratified_denominator(
+    setup_run,
+) -> None:
+    config, _ = setup_run
+    cases = json.loads(config.dataset.read_text())["questions"]
+    from legal_rag_chatbot.evaluation.benchmark_pipeline import (
+        DeterministicMockJudge,
+        run_provider_pipeline,
+    )
+
+    class FailingProvider:
+        def __init__(self, identity: str) -> None:
+            self.spec = runner.ProviderSpec(
+                identity,
+                "a" * 64,
+                prompts.fingerprint(),
+                ("A", "Geteilt"),
+                100,
+                10,
+            )
+
+        def run(self, _request):
+            raise RuntimeError("synthetic failure")
+
+    output = run_provider_pipeline(
+        config,
+        cases,
+        (FailingProvider("failure-a"), FailingProvider("failure-b")),
+        ("failure-a", "failure-b"),
+        judge=DeterministicMockJudge(),
+        judge_name="offline-test-judge",
+        mock=True,
+    )
+
+    report = json.loads((output / "report.json").read_text())
+    assert report["overall"]["denominator"] == 0
+    assert report["overall"]["missing_or_error"] == 8
+    assert report["by_category"]["synthetic"]["missing_or_error"] == 8
+    assert report["by_difficulty"]["leicht"]["missing_or_error"] > 0
+    assert report["paired_correctness_a_minus_b"]["n"] == 0
+
+
 def test_cli_mock_demo_runs_offline_pipeline(setup_run) -> None:
     config, _ = setup_run
     args = [

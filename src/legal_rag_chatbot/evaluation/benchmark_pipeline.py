@@ -265,15 +265,13 @@ def run_provider_pipeline(
         repetitions=config.repetitions,
     )
 
-    output = run_benchmark(config, providers, resume=resume)
+    output = run_benchmark(config, providers, resume=resume, allow_terminal=True)
     checkpoint = json.loads((output / "checkpoint.json").read_text(encoding="utf-8"))
     results = checkpoint["state"]["results"]
 
     id_to_case = {str(case["id"]): case for case in cases if "id" in case}
     blind_responses: list[dict] = []
     for result in results:
-        if result["status"] != "ok":
-            continue
         case_index = int(result["question_index"])
         case = cases[case_index]
         case_id = str(case.get("id", f"index-{case_index}"))
@@ -297,6 +295,16 @@ def run_provider_pipeline(
             None,
         )
         if arm is None:
+            continue
+        if result["status"] != "ok":
+            blind_responses.append(
+                {
+                    "blind_case_id": blind_id,
+                    "arm": arm,
+                    "repetition": int(result["repetition"]),
+                    "status": "error",
+                }
+            )
             continue
         blind_responses.append(
             {
@@ -337,34 +345,32 @@ def run_provider_pipeline(
     by_difficulty: dict[str, list[dict]] = defaultdict(list)
     paired: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     for record in judged:
+        blind_id = record["blind_case_id"]
+        case_id = private_mapping[blind_id]["case_id"]
+        case = id_to_case.get(case_id)
+        if case is None and case_id.startswith("index-"):
+            case = cases[int(case_id.removeprefix("index-"))]
+        if case:
+            by_category[str(case.get("category", "unknown"))].append(record)
+            by_difficulty[str(case.get("difficulty", "unknown"))].append(record)
         if record["status"] == "complete":
-            blind_id = record["blind_case_id"]
             score = {"richtig": 1.0, "teilweise": 0.5, "falsch": 0.0}.get(
                 record.get("correctness")
             )
             if score is not None:
                 paired[blind_id][record["arm"]].append(score)
-            case_id = private_mapping[blind_id]["case_id"]
-            case = id_to_case.get(case_id)
-            if case is None:
-                case = (
-                    cases[int(case_id.removeprefix("index-"))]
-                    if case_id.startswith("index-")
-                    else None
-                )
-            if case:
-                by_category[str(case.get("category", "unknown"))].append(record)
-                by_difficulty[str(case.get("difficulty", "unknown"))].append(record)
 
     scores_a = [
         {"case_id": case_id, "score": sum(scores["A"]) / len(scores["A"])}
         for case_id, scores in paired.items()
-        if "A" in scores and "B" in scores
+        if len(scores.get("A", [])) == config.repetitions
+        and len(scores.get("B", [])) == config.repetitions
     ]
     scores_b = [
         {"case_id": case_id, "score": sum(scores["B"]) / len(scores["B"])}
         for case_id, scores in paired.items()
-        if "A" in scores and "B" in scores
+        if len(scores.get("A", [])) == config.repetitions
+        and len(scores.get("B", [])) == config.repetitions
     ]
     report = {
         "kind": "offline_mock_benchmark" if mock else "private_benchmark",

@@ -319,6 +319,7 @@ def run_benchmark(
     providers: tuple[Provider, Provider],
     *,
     resume: bool = False,
+    allow_terminal: bool = False,
 ) -> Path:
     """Run or resume; output is a private directory containing answers and excerpts.
 
@@ -499,6 +500,8 @@ def run_benchmark(
                 state["pending"] = False
                 state["terminal"] = True
                 _write_state(path, state)
+                if allow_terminal:
+                    return path
                 raise BenchmarkError(
                     "Adapter failed or usage could not be bounded"
                 ) from None
