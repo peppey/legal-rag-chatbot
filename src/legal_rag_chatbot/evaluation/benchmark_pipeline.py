@@ -38,6 +38,8 @@ class MockJudge(Protocol):
 class DeterministicMockJudge:
     """Offline judge with deterministic, documented synthetic verdicts."""
 
+    __benchmark_offline__ = True
+
     def judge(self, record: Mapping[str, object]) -> dict:
         answer = str(record.get("answer") or "")
         reference = str(record.get("reference_answer") or "")
@@ -379,12 +381,141 @@ def run_provider_pipeline(
         if len(scores.get("A", [])) == config.repetitions
         and len(scores.get("B", [])) == config.repetitions
     ]
+    resource_usage = {
+        arm: {
+            "expected_answers": len(cases) * config.repetitions,
+            "observed_answers": 0,
+            "errors": 0,
+            "unattempted_answers": len(cases) * config.repetitions,
+            "tokens": 0,
+            "tokens_denominator": 0,
+            "reserved_tokens": 0,
+            "reserved_tokens_denominator": 0,
+            "reserved_cost_microunits": 0,
+            "cost_denominator": 0,
+            "error_cost_upper_bound_microunits": 0,
+            "error_cost_upper_bound_denominator": 0,
+            "error_token_upper_bound": 0,
+            "error_token_upper_bound_denominator": 0,
+            "error_attempt_upper_bound": 0,
+            "error_attempt_upper_bound_denominator": 0,
+            "latency_ms_total": 0,
+            "latency_denominator": 0,
+            "unavailable_operations": defaultdict(int),
+            "not_applicable_operations": defaultdict(int),
+            "cost_basis_counts": defaultdict(int),
+        }
+        for arm in ("A", "B")
+    }
+    for result in results:
+        case_index = int(result["question_index"])
+        case_id = str(cases[case_index].get("id", f"index-{case_index}"))
+        blind_id = next(
+            (
+                candidate
+                for candidate, identity in private_mapping.items()
+                if identity["case_id"] == case_id
+            ),
+            None,
+        )
+        if blind_id is None:
+            continue
+        system_name = provider_names[int(result["provider"])]
+        arm = next(
+            (
+                candidate
+                for candidate, identity in private_mapping[blind_id]["systems"].items()
+                if identity == system_name
+            ),
+            None,
+        )
+        if arm is None:
+            continue
+        stats = resource_usage[arm]
+        stats["observed_answers"] += 1
+        if result["status"] != "ok":
+            stats["errors"] += 1
+            bound = result.get("error_usage_bound")
+            if isinstance(bound, dict) and all(
+                type(bound.get(key)) is int and bound[key] >= 0
+                for key in (
+                    "max_tokens",
+                    "max_cost_microunits",
+                    "max_attempts",
+                )
+            ):
+                stats["error_cost_upper_bound_microunits"] += bound[
+                    "max_cost_microunits"
+                ]
+                stats["error_cost_upper_bound_denominator"] += 1
+                stats["error_token_upper_bound"] += bound["max_tokens"]
+                stats["error_token_upper_bound_denominator"] += 1
+                stats["error_attempt_upper_bound"] += bound["max_attempts"]
+                stats["error_attempt_upper_bound_denominator"] += 1
+            continue
+        usage = result["usage"]
+        stats["reserved_cost_microunits"] += usage["cost_microunits"]
+        stats["cost_denominator"] += 1
+        stats["cost_basis_counts"][usage["cost_basis"]] += 1
+        if usage["tokens"] is not None:
+            stats["tokens"] += usage["tokens"]
+            stats["tokens_denominator"] += 1
+        if usage["reserved_tokens"] is not None:
+            stats["reserved_tokens"] += usage["reserved_tokens"]
+            stats["reserved_tokens_denominator"] += 1
+        if usage["latency_ms"] is not None:
+            stats["latency_ms_total"] += usage["latency_ms"]
+            stats["latency_denominator"] += 1
+        for operation in usage["unavailable_operations"]:
+            stats["unavailable_operations"][operation] += 1
+        for operation in usage["not_applicable_operations"]:
+            stats["not_applicable_operations"][operation] += 1
+    for stats in resource_usage.values():
+        stats["unattempted_answers"] -= stats["observed_answers"]
+        stats["tokens"] = (
+            stats["tokens"]
+            if stats["tokens_denominator"] == stats["expected_answers"]
+            else None
+        )
+        stats["reserved_tokens"] = (
+            stats["reserved_tokens"]
+            if stats["reserved_tokens_denominator"] == stats["expected_answers"]
+            else None
+        )
+        stats["mean_latency_ms"] = (
+            stats["latency_ms_total"] / stats["latency_denominator"]
+            if stats["latency_denominator"]
+            else None
+        )
+        stats["unavailable_operations"] = dict(stats["unavailable_operations"])
+        stats["not_applicable_operations"] = dict(stats["not_applicable_operations"])
+        stats["cost_basis_counts"] = dict(stats["cost_basis_counts"])
+        stats["total_cost_upper_bound_microunits"] = (
+            stats["reserved_cost_microunits"]
+            + stats["error_cost_upper_bound_microunits"]
+        )
+        del stats["latency_ms_total"]
     report = {
         "kind": "offline_mock_benchmark" if mock else "private_benchmark",
         "phase": config.phase,
         "seed": config.seed,
         "provider_count": 2,
         "judge": judge_name,
+        "judge_budget": {
+            "expected_calls": len(cases) * 2 * config.repetitions,
+            "cost_ceiling_microunits_per_call": getattr(
+                judge, "cost_ceiling_microunits_per_call", None
+            ),
+            "total_cost_ceiling_microunits": (
+                len(cases)
+                * 2
+                * config.repetitions
+                * judge.cost_ceiling_microunits_per_call
+                if isinstance(judge, AnswerEvalJudgeAdapter)
+                else None
+            ),
+            "cost_is_estimated": isinstance(judge, AnswerEvalJudgeAdapter),
+        },
         "human_review": "required",
         "overall": _aggregate(judged),
         "paired_correctness_a_minus_b": paired_bootstrap(
@@ -400,6 +531,7 @@ def run_provider_pipeline(
         "by_difficulty": {
             name: _aggregate(records) for name, records in sorted(by_difficulty.items())
         },
+        "resource_usage_by_blind_arm": resource_usage,
         "gold_leaked_to_answer_providers": False,
         "caveat": (
             "Offline synthetic demonstration only; no external calls were made."

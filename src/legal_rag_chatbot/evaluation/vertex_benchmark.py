@@ -134,7 +134,15 @@ class VertexBenchmarkSession:
                 code = code()
             except Exception:
                 return False
-        return code in {429, 500, 503, "429", "500", "503", "RESOURCE_EXHAUSTED"}
+        if code in {429, 500, 503, "429", "500", "503", 14}:
+            return True
+        name = getattr(code, "name", str(code)).upper()
+        return name in {
+            "RESOURCE_EXHAUSTED",
+            "UNAVAILABLE",
+            "INTERNAL",
+            "DEADLINE_EXCEEDED",
+        }
 
     def call(
         self,

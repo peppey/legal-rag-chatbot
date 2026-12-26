@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -71,6 +70,10 @@ def _default_rag_client():
     return agentplatform.Client(project="legal-rag-chatbot", location="europe-west3")
 
 
+def _is_offline_component(component: object) -> bool:
+    return getattr(component, "__benchmark_offline__", False) is True
+
+
 class BenchmarkProviderFactory:
     """Create the local Vertex and Langdock adapters after all gates validate.
 
@@ -82,6 +85,7 @@ class BenchmarkProviderFactory:
         self,
         config: BenchmarkConfig,
         *,
+        offline_test_mode: bool = False,
         corpus_sha256: str,
         corpus_groups: tuple[str, ...],
         manifest_confirmed: bool,
@@ -105,6 +109,7 @@ class BenchmarkProviderFactory:
         judge_client: object | None = None,
         judge_fn: Callable[..., object] | None = None,
     ) -> None:
+        self.offline_test_mode = offline_test_mode
         self.config = config
         self.corpus_sha256 = corpus_sha256
         self.corpus_groups = tuple(sorted(corpus_groups))
@@ -133,6 +138,30 @@ class BenchmarkProviderFactory:
 
     def _validate(self) -> Access:
         auth = self.authorization
+        if not self.offline_test_mode:
+            raise BenchmarkError(
+                "Live provider construction remains closed until hard provider-side "
+                "spend caps can be independently verified."
+            )
+        offline_components = [
+            self.genai_client_factory,
+            self.rag_client_factory,
+            self.langdock_transport,
+        ]
+        judge_components = [self.judge, self.judge_client, self.judge_fn]
+        offline_components.extend(
+            component for component in judge_components if component is not None
+        )
+        if (
+            self.judge is None and self.judge_client is None and self.judge_fn is None
+        ) or not all(
+            component is not None and _is_offline_component(component)
+            for component in offline_components
+        ):
+            raise BenchmarkError(
+                "Offline factory mode requires explicitly marked offline SDK, "
+                "HTTP and judge adapters."
+            )
         if not all(
             (
                 auth.live_gate,
@@ -154,18 +183,10 @@ class BenchmarkProviderFactory:
             or any(c not in "0123456789abcdef" for c in self.corpus_sha256)
         ):
             raise BenchmarkError("A confirmed corpus hash is required.")
-        _inputs(self.config)
-        try:
-            manifest = json.loads(
-                self.config.corpus_manifest.read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError, TypeError):
-            raise BenchmarkError("Confirmed corpus manifest is invalid.") from None
-        if (
-            manifest.get("confirmed") is not True
-            or manifest.get("corpus_sha256") != self.corpus_sha256
-            or set(manifest.get("groups", ())) != set(self.corpus_groups)
-        ):
+        payloads, binding = _inputs(self.config)
+        if binding["corpus_sha256"] != self.corpus_sha256 or set(
+            binding["groups"]
+        ) != set(self.corpus_groups):
             raise BenchmarkError("Factory corpus binding does not match the manifest.")
         access = access_for_roles("benchmark", self.config.roles)
         if set(self.corpus_groups) != set(access.groups):
@@ -227,11 +248,7 @@ class BenchmarkProviderFactory:
             or self.local_model != MODEL
         ):
             raise BenchmarkError("Langdock spend/cost ceiling is insufficient.")
-        try:
-            dataset = json.loads(self.config.dataset.read_text(encoding="utf-8"))
-            question_count = min(len(dataset["questions"]), self.config.max_questions)
-        except (OSError, ValueError, TypeError, KeyError):
-            raise BenchmarkError("Benchmark dataset could not be validated.") from None
+        question_count = len(payloads)
         repetitions = self.config.repetitions
         answer_calls = question_count * repetitions
         judge_calls = question_count * repetitions * 2

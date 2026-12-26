@@ -354,6 +354,13 @@ def test_terminal_provider_error_is_reported_with_stratified_denominator(
     assert report["by_category"]["synthetic"]["missing_or_error"] == 8
     assert report["by_difficulty"]["leicht"]["missing_or_error"] > 0
     assert report["paired_correctness_a_minus_b"]["n"] == 0
+    error_bounds = report["resource_usage_by_blind_arm"].values()
+    assert (
+        sum(usage["error_cost_upper_bound_microunits"] for usage in error_bounds) == 10
+    )
+    assert (
+        sum(usage["error_cost_upper_bound_denominator"] for usage in error_bounds) == 1
+    )
 
 
 def test_cli_mock_demo_runs_offline_pipeline(setup_run) -> None:

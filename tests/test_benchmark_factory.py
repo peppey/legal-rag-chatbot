@@ -120,9 +120,10 @@ class FakeGenAi:
 
 
 class FakeRag:
-    def __init__(self):
+    def __init__(self, *, include_usage=True):
         self.list_calls = []
         self.retrieve_calls = []
+        self.include_usage = include_usage
         self.rag = SimpleNamespace(
             list_files=self.list_files,
             retrieve_contexts=self.retrieve_contexts,
@@ -150,7 +151,7 @@ class FakeRag:
                 query.rag_retrieval_config.ranking.rank_service.model_name,
             )
         )
-        return SimpleNamespace(
+        response = SimpleNamespace(
             contexts=SimpleNamespace(
                 contexts=[
                     SimpleNamespace(
@@ -158,14 +159,18 @@ class FakeRag:
                         source_uri="https://example.invalid/synthetic",
                     )
                 ]
-            ),
-            usage_metadata=SimpleNamespace(
-                prompt_token_count=3, candidates_token_count=0
-            ),
+            )
         )
+        if self.include_usage:
+            response.usage_metadata = SimpleNamespace(
+                prompt_token_count=3, candidates_token_count=0
+            )
+        return response
 
 
 class FakeLangdockTransport:
+    __benchmark_offline__ = True
+
     def __init__(self):
         self.calls = []
 
@@ -179,8 +184,17 @@ class FakeLangdockTransport:
 
 
 def _factory(config, auth, genai, rag, transport):
+    def genai_client_factory(_timeout):
+        return genai
+
+    def rag_client_factory():
+        return rag
+
+    genai_client_factory.__benchmark_offline__ = True
+    rag_client_factory.__benchmark_offline__ = True
     return BenchmarkProviderFactory(
         config,
+        offline_test_mode=True,
         corpus_sha256="a" * 64,
         corpus_groups=("A", "Geteilt"),
         manifest_confirmed=True,
@@ -193,13 +207,18 @@ def _factory(config, auth, genai, rag, transport):
         langdock_token_limit=10,
         timeout_seconds=30,
         sdk_timeout_seconds=5,
-        genai_client_factory=lambda _timeout: genai,
-        rag_client_factory=lambda: rag,
+        genai_client_factory=genai_client_factory,
+        rag_client_factory=rag_client_factory,
         langdock_transport=transport,
         langdock_cost_reservation_microunits=1,
         judge_cost_ceiling_microunits_per_call=1,
         judge=DeterministicMockJudge(),
     )
+
+
+def _mark_offline(factory):
+    factory.__benchmark_offline__ = True
+    return factory
 
 
 def test_factory_creates_real_adapter_classes_and_runs_complete_synthetic_report(
@@ -234,6 +253,13 @@ def test_factory_creates_real_adapter_classes_and_runs_complete_synthetic_report
     checkpoint = json.loads((output / "checkpoint.json").read_text(encoding="utf-8"))
     assert report["overall"]["denominator"] == 2
     assert report["paired_correctness_a_minus_b"]["n"] == 1
+    usage_by_arm = report["resource_usage_by_blind_arm"]
+    assert {usage_by_arm[arm]["tokens"] for arm in ("A", "B")} == {33, 7}
+    assert all(
+        usage_by_arm[arm]["expected_answers"] == 1
+        and usage_by_arm[arm]["unattempted_answers"] == 0
+        for arm in ("A", "B")
+    )
     assert all(
         "reference_answer" not in str(item) for item in checkpoint["state"]["results"]
     )
@@ -299,6 +325,98 @@ def test_chat_query_path_measures_route_rewrite_retrieval_ranker_and_answer():
     assert all(call[1] == 1 and call[2] <= 5000 for call in rag.retrieve_calls)
 
 
+def test_query_retry_is_metered_with_sdk_retry_disabled():
+    class RetryRuntimeError(RuntimeError):
+        def code(self):
+            return 503
+
+    class RetryOnceRag(FakeRag):
+        def retrieve_contexts(self, *, vertex_rag_store, query, config):
+            if not self.retrieve_calls:
+                self.retrieve_calls.append(
+                    (
+                        tuple(vertex_rag_store.rag_resources[0].rag_file_ids),
+                        config.http_options.retry_options.attempts,
+                        config.http_options.timeout,
+                        query.rag_retrieval_config.ranking.rank_service.model_name,
+                    )
+                )
+                raise RetryRuntimeError()
+            return super().retrieve_contexts(
+                vertex_rag_store=vertex_rag_store,
+                query=query,
+                config=config,
+            )
+
+    rag = RetryOnceRag()
+    session = VertexBenchmarkSession(
+        genai_client=FakeGenAi(),
+        rag_client=rag,
+        max_attempts=5,
+        max_cost_microunits=10,
+        reserve_cost_microunits_per_attempt=1,
+        reserve_tokens_per_attempt=5,
+        max_tokens=30,
+        max_output_tokens=5,
+        timeout_seconds=30,
+        sdk_timeout_seconds=5,
+        retries_per_operation=1,
+        sleeper=lambda _delay: None,
+    )
+
+    chat.answer_with_sources(
+        "Wie lange gilt der Vertrag?",
+        search_mode="corpus",
+        access=access_for_roles("benchmark", ("a",)),
+        benchmark_context=session,
+    )
+
+    assert len(rag.retrieve_calls) == 2
+    assert [call[1] for call in rag.retrieve_calls] == [1, 1]
+    assert session.usage().attempts == 4
+    assert session.usage().operations == (
+        "list_rag_files",
+        "retrieval_ranker",
+        "retrieval_ranker",
+        "answer",
+    )
+
+
+def test_missing_rag_usage_is_na_in_the_blind_resource_report(
+    synthetic_factory_inputs,
+):
+    _tmp, config, auth = synthetic_factory_inputs
+    result = _factory(
+        config,
+        auth,
+        FakeGenAi(),
+        FakeRag(include_usage=False),
+        FakeLangdockTransport(),
+    ).build()
+    from legal_rag_chatbot.evaluation.benchmark_pipeline import run_provider_pipeline
+
+    cases = json.loads(config.dataset.read_text(encoding="utf-8"))["questions"]
+    output = run_provider_pipeline(
+        config,
+        cases,
+        result.providers,
+        result.provider_names,
+        judge=result.judge,
+        judge_name=result.judge_name,
+        mock=True,
+    )
+    report = json.loads((output / "report.json").read_text(encoding="utf-8"))
+    local_usage = next(
+        usage
+        for usage in report["resource_usage_by_blind_arm"].values()
+        if usage["not_applicable_operations"].get("list_rag_files")
+    )
+
+    assert local_usage["tokens"] is None
+    assert local_usage["tokens_denominator"] == 0
+    assert local_usage["unavailable_operations"] == {"retrieval_ranker": 1}
+
+
 def test_factory_checks_all_authorization_before_constructing_clients(
     synthetic_factory_inputs,
 ):
@@ -321,13 +439,77 @@ def test_factory_checks_all_authorization_before_constructing_clients(
         rag=object(),
         transport=FakeLangdockTransport(),
     )
-    factory.genai_client_factory = lambda _timeout: created.append("genai")
-    factory.rag_client_factory = lambda: created.append("rag")
+    factory.genai_client_factory = _mark_offline(
+        lambda _timeout: created.append("genai")
+    )
+    factory.rag_client_factory = _mark_offline(lambda: created.append("rag"))
 
     with pytest.raises(Exception, match="authorization and bindings"):
         factory.build()
 
     assert created == []
+
+
+def test_factory_live_mode_stays_closed_before_constructing_any_client(
+    synthetic_factory_inputs,
+):
+    _tmp, config, auth = synthetic_factory_inputs
+    created = []
+    factory = _factory(
+        config,
+        auth,
+        genai=object(),
+        rag=object(),
+        transport=FakeLangdockTransport(),
+    )
+    factory.offline_test_mode = False
+    factory.genai_client_factory = lambda _timeout: created.append("genai")
+    factory.rag_client_factory = lambda: created.append("rag")
+
+    with pytest.raises(Exception, match="hard provider-side"):
+        factory.build()
+
+    assert created == []
+
+
+def test_factory_rejects_unmarked_provider_factories_before_construction(
+    synthetic_factory_inputs,
+):
+    _tmp, config, auth = synthetic_factory_inputs
+    created = []
+    factory = _factory(
+        config,
+        auth,
+        genai=object(),
+        rag=object(),
+        transport=FakeLangdockTransport(),
+    )
+    factory.genai_client_factory = lambda _timeout: created.append("genai")
+
+    with pytest.raises(Exception, match="explicitly marked offline"):
+        factory.build()
+
+    assert created == []
+
+
+def test_default_genai_client_config_disables_sdk_retries(monkeypatch):
+    from google import genai
+
+    from legal_rag_chatbot.evaluation.benchmark_factory import (
+        _default_genai_client,
+    )
+
+    captured = {}
+
+    def fake_client(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(genai, "Client", fake_client)
+    _default_genai_client(timeout_seconds=4)
+
+    assert captured["http_options"].retry_options.attempts == 1
+    assert captured["http_options"].timeout == 4000
 
 
 def test_cli_injected_pipeline_requires_consents_and_dry_run_never_builds_clients(

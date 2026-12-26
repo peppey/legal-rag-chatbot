@@ -533,6 +533,11 @@ def run_benchmark(
                         "repetition": repetition,
                         "provider": provider,
                         "status": "error",
+                        "error_usage_bound": {
+                            "max_tokens": specs[provider].max_tokens,
+                            "max_cost_microunits": specs[provider].max_cost_microunits,
+                            "max_attempts": specs[provider].max_attempts,
+                        },
                     }
                 )
                 state["pending"] = False

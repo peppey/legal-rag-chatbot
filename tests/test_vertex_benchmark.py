@@ -72,6 +72,27 @@ def test_budget_is_checked_before_an_additional_sdk_attempt():
     assert session.usage().reserved_cost_microunits == 10
 
 
+def test_cost_budget_is_checked_before_starting_a_new_operation():
+    session = _session(max_cost_microunits=10, retries_per_operation=0)
+    calls = []
+    session.call(
+        "rewrite",
+        lambda _timeout: (
+            calls.append("first")
+            or SimpleNamespace(
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=1, candidates_token_count=1
+                )
+            )
+        ),
+    )
+
+    with pytest.raises(VertexBenchmarkLimitError, match="cost reservation exhausted"):
+        session.call("answer", lambda _timeout: calls.append("second"))
+
+    assert calls == ["first"]
+
+
 def test_missing_usage_is_explicit_and_not_reported_as_zero():
     session = _session()
     session.call("retrieval_ranker", lambda _timeout: object())
