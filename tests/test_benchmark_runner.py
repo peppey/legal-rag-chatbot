@@ -273,7 +273,10 @@ def test_cli_dry_run_never_executes(setup_run, capsys):
     assert runner.main(args + ["--dry-run"]) == 0
     assert runner.main(args) == 1
     assert not list(config.output.glob("benchmark-*"))
-    assert capsys.readouterr() == ("", "")
+    assert capsys.readouterr() == (
+        "",
+        "Select --mock-demo for the offline pipeline or --dry-run to validate inputs.\n",
+    )
 
 
 def test_complete_mock_pipeline_has_blinding_report_and_no_gold_in_provider_calls(
@@ -298,6 +301,17 @@ def test_complete_mock_pipeline_has_blinding_report_and_no_gold_in_provider_call
         "reference_answer" not in str(result)
         for result in checkpoint["state"]["results"]
     )
+
+
+def test_mock_pipeline_bootstraps_repetitions_at_case_level(setup_run) -> None:
+    config, _ = setup_run
+    from legal_rag_chatbot.evaluation.benchmark_pipeline import run_mock_pipeline
+
+    output = run_mock_pipeline(config)
+
+    report = json.loads((output / "report.json").read_text())
+    assert report["overall"]["denominator"] == 8
+    assert report["paired_correctness_a_minus_b"]["n"] == 2
 
 
 def test_cli_mock_demo_runs_offline_pipeline(setup_run) -> None:
@@ -332,3 +346,38 @@ def test_cli_mock_demo_runs_offline_pipeline(setup_run) -> None:
     output = next(path for path in config.output.glob("benchmark-*") if path.is_dir())
     assert (output / "report.json").is_file()
     assert (output / "private-mapping.json").is_file()
+
+
+def test_cli_live_gate_fails_before_any_provider_call(setup_run, capsys) -> None:
+    config, _ = setup_run
+    args = [
+        "--dataset",
+        str(config.dataset),
+        "--corpus-manifest",
+        str(config.corpus_manifest),
+        "--output",
+        str(config.output),
+        "--role",
+        "a",
+        "--phase",
+        "dev",
+        "--seed",
+        "7",
+        "--repetitions",
+        "1",
+        "--max-questions",
+        "2",
+        "--max-calls",
+        "4",
+        "--max-tokens",
+        "800",
+        "--max-cost-microunits",
+        "80",
+        "--live-gate",
+    ]
+
+    assert runner.main(args) == 1
+    assert (
+        "Live execution is blocked before any provider call" in capsys.readouterr().err
+    )
+    assert not list(config.output.glob("benchmark-*"))

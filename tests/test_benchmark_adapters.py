@@ -181,10 +181,14 @@ def test_langdock_mock_transport_request_and_retry_boundaries(
     assert len(calls) == 2
     assert calls[0]["url"] == "https://api.langdock.com/agent/v1/chat/completions"
     assert calls[0]["authorization"].startswith("Bearer ")
-    assert calls[0]["payload"]["messages"][-1]["role"] == "user"
-    assert calls[0]["payload"]["messages"][-1]["parts"][0]["text"] == (
-        "Welche Kündigungsfrist gilt?"
-    )
+    assert calls[0]["payload"]["messages"][-1] == {
+        "role": "user",
+        "content": "Welche Kündigungsfrist gilt?",
+    }
+    assert calls[0]["payload"]["messages"][0] == {
+        "role": "user",
+        "content": "Vorheriger Kontext",
+    }
 
 
 @pytest.mark.parametrize(

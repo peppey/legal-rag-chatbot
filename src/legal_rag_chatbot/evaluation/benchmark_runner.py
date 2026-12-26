@@ -14,6 +14,7 @@ import os
 import random
 import secrets
 import stat
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -546,7 +547,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--live-gate",
         action="store_true",
-        help="Unused by the current CLI; real provider execution remains disabled.",
+        help="Request live execution; currently blocked unless end-to-end usage is measurable.",
     )
     parser.add_argument(
         "--resume",
@@ -587,12 +588,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.live_gate:
             raise BenchmarkError(
-                "Live provider adapters are not wired into the CLI; "
-                "their credentials and measured usage must be supplied explicitly."
+                "Live execution is blocked before any provider call: this CLI cannot "
+                "measure every local RAG/Vertex operation and retry or enforce a "
+                "complete provider-side budget. A configured provider factory, "
+                "verified corpus/access bindings, provider spend limits, and explicit "
+                "approval are still required."
             )
-        raise BenchmarkError("No provider adapters are wired into the CLI")
-        return 0
-    except (BenchmarkError, OSError):
+        raise BenchmarkError(
+            "Select --mock-demo for the offline pipeline or --dry-run to validate inputs."
+        )
+    except BenchmarkError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    except OSError:
+        print("Benchmark input/output failed.", file=sys.stderr)
         return 1
 
 

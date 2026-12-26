@@ -335,7 +335,7 @@ def run_provider_pipeline(
 
     by_category: dict[str, list[dict]] = defaultdict(list)
     by_difficulty: dict[str, list[dict]] = defaultdict(list)
-    paired: dict[tuple[str, int], dict[str, dict]] = defaultdict(dict)
+    paired: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     for record in judged:
         if record["status"] == "complete":
             blind_id = record["blind_case_id"]
@@ -343,10 +343,7 @@ def run_provider_pipeline(
                 record.get("correctness")
             )
             if score is not None:
-                paired[(blind_id, int(record["repetition"]))][record["arm"]] = {
-                    "case_id": f"{blind_id}:{record['repetition']}",
-                    "score": score,
-                }
+                paired[blind_id][record["arm"]].append(score)
             case_id = private_mapping[blind_id]["case_id"]
             case = id_to_case.get(case_id)
             if case is None:
@@ -359,8 +356,16 @@ def run_provider_pipeline(
                 by_category[str(case.get("category", "unknown"))].append(record)
                 by_difficulty[str(case.get("difficulty", "unknown"))].append(record)
 
-    scores_a = [pair["A"] for pair in paired.values() if "A" in pair and "B" in pair]
-    scores_b = [pair["B"] for pair in paired.values() if "A" in pair and "B" in pair]
+    scores_a = [
+        {"case_id": case_id, "score": sum(scores["A"]) / len(scores["A"])}
+        for case_id, scores in paired.items()
+        if "A" in scores and "B" in scores
+    ]
+    scores_b = [
+        {"case_id": case_id, "score": sum(scores["B"]) / len(scores["B"])}
+        for case_id, scores in paired.items()
+        if "A" in scores and "B" in scores
+    ]
     report = {
         "kind": "offline_mock_benchmark" if mock else "private_benchmark",
         "phase": config.phase,

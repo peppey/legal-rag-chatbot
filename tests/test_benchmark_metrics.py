@@ -123,6 +123,19 @@ def test_missing_judge_arms_have_explicit_status_only_records() -> None:
     }
 
 
+def test_missing_repetitions_have_explicit_status_only_records() -> None:
+    cases = [{"id": "case-1", "question": "Frage?", "reference_answer": "Antwort."}]
+    requests, private = create_blind_benchmark(
+        cases, ["sys-a", "sys-b"], 2, repetitions=2
+    )
+
+    records = create_judge_records(requests, [], cases, private, repetitions=2)
+
+    assert len(records) == 4
+    assert {record["status"] for record in records} == {"missing_response"}
+    assert {record["repetition"] for record in records} == {0, 1}
+
+
 def test_judge_records_reject_error_missing_or_unmarked_answers() -> None:
     cases = [{"id": "case-1", "question": "Frage?", "reference_answer": "Antwort."}]
     requests, private = create_blind_benchmark(cases, ["sys-a", "sys-b"], 2)

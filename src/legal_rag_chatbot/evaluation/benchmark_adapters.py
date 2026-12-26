@@ -439,16 +439,14 @@ class LangdockAdapter:
         for turn in request.history:
             messages.append(
                 {
-                    "id": f"history-{len(messages) + 1}",
                     "role": turn.role,
-                    "parts": [{"type": "text", "text": turn.content}],
+                    "content": turn.content,
                 }
             )
         messages.append(
             {
-                "id": f"question-{len(messages) + 1}",
                 "role": "user",
-                "parts": [{"type": "text", "text": request.question}],
+                "content": request.question,
             }
         )
         payload = {
