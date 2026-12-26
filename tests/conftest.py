@@ -1,7 +1,20 @@
+import socket
+
 import numpy as np
 import pytest
 
 KEYWORDS = ["kuendigung", "miete", "urheber"]
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    def blocked(*args, **kwargs):
+        raise AssertionError("Unexpected network access in offline test")
+
+    monkeypatch.setattr(socket.socket, "connect", blocked)
+    monkeypatch.setattr(socket.socket, "connect_ex", blocked)
+    monkeypatch.setattr(socket, "create_connection", blocked)
+    monkeypatch.setattr(socket, "getaddrinfo", blocked)
 
 
 def fake_embedder(texts: list[str], task_type: str) -> np.ndarray:
