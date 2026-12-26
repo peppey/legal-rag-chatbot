@@ -181,6 +181,9 @@ def test_langdock_mock_transport_request_and_retry_boundaries(
     assert len(calls) == 2
     assert calls[0]["url"] == "https://api.langdock.com/agent/v1/chat/completions"
     assert calls[0]["authorization"].startswith("Bearer ")
+    assert calls[0]["payload"]["agentId"] == "synthetic-agent"
+    assert calls[0]["payload"]["stream"] is False
+    assert calls[0]["payload"]["maxSteps"] == 20
     assert calls[0]["payload"]["messages"][-1] == {
         "role": "user",
         "content": "Welche Kündigungsfrist gilt?",
@@ -189,6 +192,43 @@ def test_langdock_mock_transport_request_and_retry_boundaries(
         "role": "user",
         "content": "Vorheriger Kontext",
     }
+
+
+def test_langdock_non_retryable_http_error_is_sanitized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LANGDOCK_SPEND_LIMIT_CONFIRMED", "1")
+    monkeypatch.setenv("LANGDOCK_SPEND_LIMIT_MICROUNITS", "100000")
+    monkeypatch.setenv("LANGDOCK_API_KEY", "not-a-real-key")
+    calls = []
+
+    class ErrorTransport:
+        def post(self, *_args, **_kwargs):
+            calls.append(1)
+            return 401, {"error": "secret response detail"}, {}
+
+    adapter = LangdockAdapter(
+        live_gate=True,
+        agent_id="synthetic-agent",
+        transport=ErrorTransport(),
+        retries=3,
+        conservative_cost_microunits_per_call=10,
+        spec=ProviderSpec(
+            "langdock",
+            "a" * 64,
+            prompts.fingerprint(),
+            ("A",),
+            100,
+            40,
+            max_attempts=4,
+        ),
+    )
+
+    with pytest.raises(BenchmarkAdapterError) as error:
+        adapter.run(request())
+
+    assert str(error.value) == "Langdock request returned a non-success status."
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize(
