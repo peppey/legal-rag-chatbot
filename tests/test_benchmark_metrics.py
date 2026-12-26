@@ -51,6 +51,7 @@ def test_judge_records_are_blinded_and_sources_do_not_gain_citations() -> None:
         {
             "blind_case_id": request["blind_case_id"],
             "arm": request["arm"],
+            "status": "ok" if request["arm"] == "A" else "success",
             "answer": "Laufzeit: 12 Monate [1].",
             "sources": [
                 {
@@ -73,16 +74,95 @@ def test_judge_records_are_blinded_and_sources_do_not_gain_citations() -> None:
             "system",
             "document_id",
             "document_name",
-        } & record.keys()
+        }
+        & record.keys()
         for record in judged
     )
     assert judged[0]["history"] == cases[0]["history"]
     assert judged[0]["category"] == "nicht_im_korpus"
     assert judged[0]["unanswerable"] is True
+    assert all(record["status"] == "complete" for record in judged)
     assert judged[0]["sources"] == [
         {"citation": "[1]", "text": "Laufzeit: 12 Monate."},
         {"citation": None, "text": "Auszug ohne Zitat"},
     ]
+
+
+def test_missing_judge_arms_have_explicit_status_only_records() -> None:
+    cases = [{"id": "case-1", "question": "Frage?", "reference_answer": "Antwort."}]
+    requests, private = create_blind_benchmark(cases, ["sys-a", "sys-b"], 2)
+    blind_id = requests[0]["blind_case_id"]
+    response_a = {
+        "blind_case_id": blind_id,
+        "arm": "A",
+        "status": "success",
+        "answer": "Antwort.",
+        "sources": [{"text": "Auszug"}],
+    }
+
+    records = create_judge_records(
+        [request for request in requests if request["arm"] != "A"],
+        [response_a],
+        cases,
+        private,
+    )
+
+    assert len(records) == 2
+    by_arm = {record["arm"]: record for record in records}
+    assert by_arm["A"] == {
+        "blind_case_id": blind_id,
+        "arm": "A",
+        "status": "missing_request",
+    }
+    assert by_arm["B"] == {
+        "blind_case_id": blind_id,
+        "arm": "B",
+        "status": "missing_response",
+    }
+
+
+def test_judge_records_reject_error_missing_or_unmarked_answers() -> None:
+    cases = [{"id": "case-1", "question": "Frage?", "reference_answer": "Antwort."}]
+    requests, private = create_blind_benchmark(cases, ["sys-a", "sys-b"], 2)
+    blind_id = requests[0]["blind_case_id"]
+    responses = [
+        {
+            "blind_case_id": blind_id,
+            "arm": "A",
+            "status": "error",
+        },
+        {
+            "blind_case_id": blind_id,
+            "arm": "B",
+            "status": "success",
+            "answer": None,
+        },
+    ]
+
+    records = create_judge_records(requests, responses, cases, private)
+
+    by_arm = {record["arm"]: record for record in records}
+    assert by_arm["A"]["status"] == "response_error"
+    assert "answer" not in by_arm["A"]
+    assert by_arm["B"]["status"] == "missing_answer"
+
+    unmarked = [
+        {
+            "blind_case_id": blind_id,
+            "arm": "A",
+            "answer": "Antwort.",
+        },
+        {
+            "blind_case_id": blind_id,
+            "arm": "B",
+            "status": "success",
+            "answer": "Antwort.",
+        },
+    ]
+    unmarked_records = create_judge_records(requests, unmarked, cases, private)
+    assert {record["arm"]: record["status"] for record in unmarked_records}[
+        "A"
+    ] == "response_status_missing_or_invalid"
 
 
 def test_source_normalization_preserves_explicit_labels_only() -> None:
@@ -151,8 +231,16 @@ def test_paired_bootstrap_uses_only_matching_available_per_case_scores() -> None
 
 def test_paired_bootstrap_supports_answer_metrics_without_retrieval_status() -> None:
     result = paired_bootstrap(
-        [{"case_id": "one", "correctness": 1.0}],
-        [{"case_id": "one", "correctness": 0.0}],
+        [
+            {"case_id": "one", "retrieval_available": False, "correctness": 1.0},
+            {"case_id": "two", "correctness": float("nan")},
+            {"case_id": "three", "correctness": float("inf")},
+        ],
+        [
+            {"case_id": "one", "retrieval_available": False, "correctness": 0.0},
+            {"case_id": "two", "correctness": 0.0},
+            {"case_id": "three", "correctness": 0.0},
+        ],
         "correctness",
         resamples=20,
     )

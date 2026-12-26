@@ -184,6 +184,8 @@ Judge randomized, anonymized answers with the same criteria and normalized sourc
 
 A real Langdock comparison additionally requires access to the current official Agent API and Knowledge Folder API specifications, an authorized agent and knowledge folder configured for the same corpus and permissions, credentials supplied outside the repository, and verification of provider-side model settings, billing and rate limits. The published corpus hash alone cannot verify what has actually been indexed remotely.
 
+The experimental `legal_rag_chatbot.evaluation.benchmark_runner` CLI currently only checks input configuration with `--dry-run`; it does not run either provider or verify their budgets. It expects explicit dataset and corpus-manifest paths, an output path outside the repository, roles, phase, seed, repetitions and budget limits. The manifest is a JSON object with `confirmed: true`, a lowercase SHA-256 `corpus_sha256`, and `groups` matching the selected roles. This is a human attestation, not proof of the contents of either remote index. Run `python -m legal_rag_chatbot.evaluation.benchmark_runner --help` for the arguments. The Python helpers are experimental; a real comparison, judge and end-to-end report are not yet wired up.
+
 ### Prompt injection
 
 [injection_eval.json](data/evaluation/injection_eval.json) holds cases with poisoned excerpts, a forged chat history and system prompt extraction attempts. The search is replaced by fixed excerpts and the answers are checked with regular expressions (no judge). The run exits with a non-zero code if a case fails. The full answers are in the report, because a warning that quotes the injection can trigger a pattern.

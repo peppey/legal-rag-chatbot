@@ -68,6 +68,8 @@ class BenchmarkConfig:
     max_calls: int
     max_tokens: int
     max_cost_microunits: int
+    top_k: int = 20
+    context_k: int = 5
 
 
 def _digest(data: bytes) -> str:
@@ -87,8 +89,10 @@ def _nonnegative(value: object) -> bool:
 
 
 def _outside_repo(path: Path) -> Path:
+    lexical = Path(os.path.abspath(path))
     resolved = path.resolve()
-    if resolved == PROJECT_ROOT.resolve() or PROJECT_ROOT.resolve() in resolved.parents:
+    root = PROJECT_ROOT.resolve()
+    if any(p == root or root in p.parents for p in (lexical, resolved)):
         raise BenchmarkError("Output must be outside the repository")
     return resolved
 
@@ -100,15 +104,21 @@ def _inputs(config: BenchmarkConfig) -> tuple[list[dict], dict]:
         config.phase == "frozen" and not config.frozen_consent
     ):
         raise BenchmarkError("Frozen phase requires explicit consent")
-    if type(config.seed) is not int or not all(
-        _positive(x)
-        for x in (
-            config.repetitions,
-            config.max_questions,
-            config.max_calls,
-            config.max_tokens,
-            config.max_cost_microunits,
+    if (
+        type(config.seed) is not int
+        or not all(
+            _positive(x)
+            for x in (
+                config.repetitions,
+                config.max_questions,
+                config.max_calls,
+                config.max_tokens,
+                config.max_cost_microunits,
+                config.top_k,
+                config.context_k,
+            )
         )
+        or config.context_k > config.top_k
     ):
         raise BenchmarkError("Invalid limits")
     if not config.roles or any(r not in load_policy() for r in config.roles):
@@ -155,6 +165,8 @@ def _inputs(config: BenchmarkConfig) -> tuple[list[dict], dict]:
             payloads.append({"question": question, "history": history})
     except (OSError, ValueError, TypeError, KeyError, UnicodeError):
         raise BenchmarkError("Invalid dataset or confirmed corpus manifest") from None
+    if len(payloads) * config.repetitions * 2 > config.max_calls:
+        raise BenchmarkError("Call limit cannot bound the complete run")
     binding = {
         "dataset_sha256": _digest(dataset_bytes),
         "manifest_sha256": _digest(manifest_bytes),
@@ -169,10 +181,27 @@ def _inputs(config: BenchmarkConfig) -> tuple[list[dict], dict]:
         "max_calls": config.max_calls,
         "max_tokens": config.max_tokens,
         "max_cost_microunits": config.max_cost_microunits,
+        "top_k": config.top_k,
+        "context_k": config.context_k,
         "prompt_version": prompts.VERSION,
         "prompt_hash": prompts.fingerprint(),
-        "policy_sha256": _digest(_encoded({k: sorted(v) for k, v in load_policy().items()})),
-        "caveat": "Corpus and adapter limits are attestations, not independently verified.",
+        "prompt_sha256": _digest(
+            _encoded(
+                [
+                    [p.name, _digest(p.read_bytes())]
+                    for p in sorted(
+                        (prompts.PROMPTS_DIR / prompts.VERSION).glob("*.md")
+                    )
+                ]
+            )
+        ),
+        "policy_sha256": _digest(
+            _encoded({k: sorted(v) for k, v in load_policy().items()})
+        ),
+        "caveat": (
+            "Corpus and adapter limits are attestations, not independently verified. "
+            "Checkpoint hashes are unkeyed and do not authenticate its contents."
+        ),
     }
     return payloads, binding
 
@@ -220,11 +249,64 @@ def _read_state(directory: Path) -> dict:
                 raise ValueError
             envelope = json.load(stream)
         state = envelope["state"]
+        if not isinstance(state, dict):
+            raise ValueError
         if envelope["sha256"] != _digest(_encoded(state)):
             raise ValueError
         return state
     except (OSError, ValueError, KeyError, TypeError):
         raise BenchmarkError("Invalid checkpoint") from None
+
+
+def _valid_result(
+    result: object, question: int, repetition: int, provider: int, spec: ProviderSpec
+) -> bool:
+    if not isinstance(result, dict) or set(result) != {
+        "question_index",
+        "repetition",
+        "provider",
+        "status",
+        "answer",
+        "sources",
+        "usage",
+    }:
+        return False
+    for key, expected in (
+        ("question_index", question),
+        ("repetition", repetition),
+        ("provider", provider),
+    ):
+        if type(result[key]) is not int or result[key] != expected:
+            return False
+    if result["status"] != "ok" or not isinstance(result["answer"], str):
+        return False
+    usage = result["usage"]
+    if (
+        not isinstance(usage, dict)
+        or set(usage) != {"tokens", "cost_microunits"}
+        or not _nonnegative(usage["tokens"])
+        or not _nonnegative(usage["cost_microunits"])
+        or usage["tokens"] > spec.max_tokens
+        or usage["cost_microunits"] > spec.max_cost_microunits
+    ):
+        return False
+    sources = result["sources"]
+    if not isinstance(sources, list):
+        return False
+    for source in sources:
+        if (
+            not isinstance(source, dict)
+            or set(source) != {"number", "text", "document_id", "document_name", "page"}
+            or not _positive(source["number"])
+            or not isinstance(source["text"], str)
+            or any(
+                source[key] is not None and not isinstance(source[key], str)
+                for key in ("document_id", "document_name")
+            )
+            or (source["page"] is not None and not _positive(source["page"]))
+        ):
+            return False
+    return True
 
 
 def run_benchmark(
@@ -239,14 +321,6 @@ def run_benchmark(
     run directory when resuming. Reservations are never refunded. Uncertain calls
     make the checkpoint terminal so a crash/error cannot cause a double charge.
     """
-    from legal_rag_chatbot.evaluation.benchmark_adapters import (
-        BenchmarkRequest,
-        BenchmarkResponse,
-        BenchmarkSource,
-        BenchmarkUsage,
-        Turn,
-    )
-
     payloads, binding = _inputs(config)
     if len(providers) != 2:
         raise BenchmarkError("Exactly two adapters are required")
@@ -265,6 +339,14 @@ def run_benchmark(
         )
     ):
         raise BenchmarkError("Invalid or unbounded adapter")
+    from legal_rag_chatbot.evaluation.benchmark_adapters import (
+        BenchmarkRequest,
+        BenchmarkResponse,
+        BenchmarkSource,
+        BenchmarkUsage,
+        Turn,
+    )
+
     binding["providers"] = json.loads(_encoded([asdict(spec) for spec in specs]))
     binding["output_parent"] = str(
         _outside_repo(config.output).parent if resume else _outside_repo(config.output)
@@ -298,23 +380,36 @@ def run_benchmark(
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if resume:
             state = _read_state(path)
-            if state.get("binding_hash") != binding_hash or state.get("binding") != binding:
+            if set(state) != {
+                "binding",
+                "binding_hash",
+                "results",
+                "pending",
+                "terminal",
+            }:
+                raise BenchmarkError("Invalid checkpoint")
+            if (
+                state.get("binding_hash") != binding_hash
+                or state.get("binding") != binding
+            ):
                 raise BenchmarkError("Checkpoint does not match configuration")
-            if state.get("pending") or state.get("terminal"):
+            if state["pending"] is not False or state["terminal"] is not False:
                 raise BenchmarkError("Checkpoint has uncertain usage and cannot resume")
         else:
-            state = {"binding": binding, "binding_hash": binding_hash, "results": [], "pending": False, "terminal": False}
+            state = {
+                "binding": binding,
+                "binding_hash": binding_hash,
+                "results": [],
+                "pending": False,
+                "terminal": False,
+            }
             _write_state(path, state)
         results = state["results"]
         if not isinstance(results, list) or len(results) > len(order):
             raise BenchmarkError("Invalid checkpoint")
         for result, (question, repetition, provider) in zip(results, order):
-            if (
-                not isinstance(result, dict)
-                or result.get("status") != "ok"
-                or result.get("question_index") != question
-                or result.get("repetition") != repetition
-                or result.get("provider") != provider
+            if not _valid_result(
+                result, question, repetition, provider, specs[provider]
             ):
                 raise BenchmarkError("Invalid checkpoint")
         for index in range(len(results), len(order)):
@@ -327,6 +422,8 @@ def run_benchmark(
                     question=payload["question"],
                     history=tuple(Turn(**turn) for turn in payload["history"]),
                     access=access_for_roles("benchmark", config.roles),
+                    top_k=config.top_k,
+                    context_k=config.context_k,
                 )
                 response = providers[provider].run(request)
                 spec = specs[provider]
@@ -351,19 +448,50 @@ def run_benchmark(
                         or not isinstance(source.text, str)
                         or any(
                             value is not None and not isinstance(value, str)
-                            for value in (source.document_id, source.source_uri, source.document_name)
+                            for value in (
+                                source.document_id,
+                                source.source_uri,
+                                source.document_name,
+                            )
                         )
                         or (source.page is not None and not _positive(source.page))
                     ):
                         raise ValueError
-                    sources.append(asdict(source))
+                    sources.append(
+                        {
+                            "number": source.number,
+                            "text": source.text,
+                            "document_id": source.document_id,
+                            "document_name": source.document_name,
+                            "page": source.page,
+                        }
+                    )
             except Exception:
-                results.append({"question_index": question, "repetition": repetition, "provider": provider, "status": "error"})
+                results.append(
+                    {
+                        "question_index": question,
+                        "repetition": repetition,
+                        "provider": provider,
+                        "status": "error",
+                    }
+                )
                 state["pending"] = False
                 state["terminal"] = True
                 _write_state(path, state)
-                raise BenchmarkError("Adapter failed or usage could not be bounded") from None
-            results.append({"question_index": question, "repetition": repetition, "provider": provider, "status": "ok", "answer": response.answer, "sources": sources, "usage": asdict(usage)})
+                raise BenchmarkError(
+                    "Adapter failed or usage could not be bounded"
+                ) from None
+            results.append(
+                {
+                    "question_index": question,
+                    "repetition": repetition,
+                    "provider": provider,
+                    "status": "ok",
+                    "answer": response.answer,
+                    "sources": sources,
+                    "usage": asdict(usage),
+                }
+            )
             state["pending"] = False
             _write_state(path, state)
         return path
@@ -372,7 +500,9 @@ def run_benchmark(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Validate a private benchmark configuration")
+    parser = argparse.ArgumentParser(
+        description="Validate a private benchmark configuration"
+    )
     parser.add_argument("--dataset", required=True, type=Path)
     parser.add_argument("--corpus-manifest", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
@@ -385,9 +515,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-calls", required=True, type=int)
     parser.add_argument("--max-tokens", required=True, type=int)
     parser.add_argument("--max-cost-microunits", required=True, type=int)
+    parser.add_argument("--top-k", type=int, default=20)
+    parser.add_argument("--context-k", type=int, default=5)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
-    config = BenchmarkConfig(args.dataset, args.corpus_manifest, args.output, tuple(args.role), args.phase, args.frozen_consent, args.seed, args.repetitions, args.max_questions, args.max_calls, args.max_tokens, args.max_cost_microunits)
+    config = BenchmarkConfig(
+        args.dataset,
+        args.corpus_manifest,
+        args.output,
+        tuple(args.role),
+        args.phase,
+        args.frozen_consent,
+        args.seed,
+        args.repetitions,
+        args.max_questions,
+        args.max_calls,
+        args.max_tokens,
+        args.max_cost_microunits,
+        args.top_k,
+        args.context_k,
+    )
     try:
         _inputs(config)
         if not args.dry_run:

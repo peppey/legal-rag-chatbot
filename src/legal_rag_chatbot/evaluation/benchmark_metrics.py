@@ -101,12 +101,16 @@ def create_judge_records(
     """Join blinded answers to gold references for judging, without identities.
 
     Responses use ``blind_case_id``, ``arm``, ``answer`` and optional ``sources``.
+    Missing arms are represented by status-only records, not silently omitted.
     The original case/system identifiers remain only in ``private_mapping``.
     """
     cases_by_id = {str(case["id"]): case for case in cases}
-    request_index = {
-        (str(item["blind_case_id"]), str(item["arm"])): item for item in requests
-    }
+    request_index: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for item in requests:
+        key = (str(item["blind_case_id"]), str(item["arm"]))
+        if key in request_index:
+            raise ValueError("Duplicate request for blinded arm.")
+        request_index[key] = item
     response_index: dict[tuple[str, str], Mapping[str, Any]] = {}
     for response in responses:
         key = (str(response["blind_case_id"]), str(response["arm"]))
@@ -122,15 +126,53 @@ def create_judge_records(
         case = cases_by_id[case_id]
         for arm in ("A", "B"):
             key = (blind_id, arm)
-            if key not in request_index or key not in response_index:
+            has_request = key in request_index
+            has_response = key in response_index
+            if not (has_request and has_response):
+                if not has_request and not has_response:
+                    status = "missing_request_and_response"
+                elif not has_request:
+                    status = "missing_request"
+                else:
+                    status = "missing_response"
+                records.append(
+                    {
+                        "blind_case_id": blind_id,
+                        "arm": arm,
+                        "status": status,
+                    }
+                )
                 continue
             response = response_index[key]
+            if response.get("status") not in {"ok", "success"}:
+                records.append(
+                    {
+                        "blind_case_id": blind_id,
+                        "arm": arm,
+                        "status": (
+                            "response_error"
+                            if response.get("status") == "error"
+                            else "response_status_missing_or_invalid"
+                        ),
+                    }
+                )
+                continue
+            if response.get("answer") is None:
+                records.append(
+                    {
+                        "blind_case_id": blind_id,
+                        "arm": arm,
+                        "status": "missing_answer",
+                    }
+                )
+                continue
             record: dict[str, Any] = {
                 "blind_case_id": blind_id,
                 "arm": arm,
+                "status": "complete",
                 "question": request_index[key]["question"],
                 "reference_answer": case["reference_answer"],
-                "answer": str(response.get("answer") or ""),
+                "answer": str(response["answer"]),
                 "sources": normalize_sources(response.get("sources", [])),
                 "unanswerable": bool(
                     case.get(
@@ -199,16 +241,16 @@ def retrieval_metrics(
     result: dict[str, Any] = {
         "retrieval_available": available,
         "relevant_document_count": relevant_count,
-        "mrr": 1 / first_rank if scoreable and first_rank is not None else (
-            0.0 if scoreable else None
-        ),
+        "mrr": 1 / first_rank
+        if scoreable and first_rank is not None
+        else (0.0 if scoreable else None),
         "mrr_denominator": int(scoreable),
     }
     for k in ks:
         found = set(ranked[:k]) & relevant.keys()
         recall = len(found) / relevant_count if scoreable else None
         actual_dcg = sum(
-            (2**relevant[doc] - 1) / math.log2(rank + 1)
+            (2 ** relevant[doc] - 1) / math.log2(rank + 1)
             for rank, doc in enumerate(ranked[:k], start=1)
             if doc in relevant
         )
@@ -221,9 +263,9 @@ def retrieval_metrics(
         result[f"recall@{k}"] = recall
         result[f"recall@{k}_denominator"] = relevant_count if scoreable else 0
         result[f"ndcg@{k}"] = (
-            actual_dcg / ideal_dcg if scoreable and ideal_dcg else (
-                0.0 if scoreable else None
-            )
+            actual_dcg / ideal_dcg
+            if scoreable and ideal_dcg
+            else (0.0 if scoreable else None)
         )
         result[f"ndcg@{k}_denominator"] = int(scoreable)
     return result
@@ -240,9 +282,11 @@ def paired_bootstrap(
 ) -> dict[str, Any]:
     """Bootstrap paired per-case ``A - B`` differences, excluding missing ranks.
 
-    Only case IDs present in both inputs with ``retrieval_available`` true and a
-    non-null metric on both sides are resampled. The input records must already
-    contain one per-case metric; aggregate rankings are never bootstrapped.
+    Only IDs present in both inputs and with non-null scores on both sides are
+    resampled. Ranking metrics additionally require ``retrieval_available`` true
+    on both sides. Answer metrics ignore retrieval availability entirely. The
+    input records must already contain one per-case metric; aggregate rankings
+    are never bootstrapped.
     """
     if resamples < 1:
         raise ValueError("resamples must be positive.")
@@ -260,14 +304,32 @@ def paired_bootstrap(
 
     a_by_id = index(results_a)
     b_by_id = index(results_b)
-    differences = [
-        float(a_by_id[case_id][metric]) - float(b_by_id[case_id][metric])
-        for case_id in sorted(a_by_id.keys() & b_by_id.keys())
-        if a_by_id[case_id].get("retrieval_available", True) is not False
-        and b_by_id[case_id].get("retrieval_available", True) is not False
-        and a_by_id[case_id].get(metric) is not None
-        and b_by_id[case_id].get(metric) is not None
-    ]
+    ranking_metric = metric == "mrr" or metric.startswith(("recall@", "ndcg@"))
+
+    def finite_score(row: Mapping[str, Any]) -> float | None:
+        value = row.get(metric)
+        if value is None:
+            return None
+        try:
+            score = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return score if math.isfinite(score) else None
+
+    differences: list[float] = []
+    for case_id in sorted(a_by_id.keys() & b_by_id.keys()):
+        if ranking_metric and not (
+            a_by_id[case_id].get("retrieval_available") is True
+            and b_by_id[case_id].get("retrieval_available") is True
+        ):
+            continue
+        score_a = finite_score(a_by_id[case_id])
+        score_b = finite_score(b_by_id[case_id])
+        if score_a is None or score_b is None:
+            continue
+        difference = score_a - score_b
+        if math.isfinite(difference):
+            differences.append(difference)
     if not differences:
         return {
             "metric": metric,
@@ -280,8 +342,7 @@ def paired_bootstrap(
     rng = random.Random(seed)
     n = len(differences)
     estimates = sorted(
-        sum(rng.choice(differences) for _ in range(n)) / n
-        for _ in range(resamples)
+        sum(rng.choice(differences) for _ in range(n)) / n for _ in range(resamples)
     )
     tail = (1 - confidence) / 2
 

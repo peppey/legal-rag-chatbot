@@ -5,13 +5,14 @@ import pytest
 from legal_rag_chatbot.access import Access
 from legal_rag_chatbot.evaluation.benchmark_adapters import (
     AdapterNotSupportedError,
-    BenchmarkAdapterError,
     BenchmarkRequest,
+    BenchmarkResponse,
     BenchmarkSource,
+    BenchmarkUsage,
     LangdockAdapter,
     LocalRagAdapter,
+    Turn,
 )
-from legal_rag_chatbot.llm.chat import Answer, Source, Turn
 
 
 def request(access: Access | None = None, **kwargs) -> BenchmarkRequest:
@@ -37,81 +38,53 @@ def test_request_validates_limits_and_is_immutable() -> None:
         request(top_k=2, context_k=3)
 
 
-def test_local_adapter_passes_access_and_limits_and_maps_sources() -> None:
+def test_common_request_and_response_preserve_history_sources_and_usage() -> None:
     history = (Turn(role="user", content="Vorheriger Kontext"),)
-    access = Access("evaluator-a", frozenset({"A", "Geteilt"}))
-    calls = []
-
-    def answer_fn(question, **kwargs):
-        calls.append((question, kwargs))
-        return Answer(
-            text="Die Frist beträgt drei Monate [1].",
-            sources=[
-                Source(
-                    number=1,
-                    document_id="CASE-001",
-                    source_uri="gs://bucket/chunk.jsonl",
-                    text="Die Kündigungsfrist beträgt drei Monate.",
-                    document_name="Mietvertrag",
-                    page=4,
-                )
-            ],
-        )
-
-    result = LocalRagAdapter(answer_fn).run(
-        request(access=access, history=history, top_k=12, context_k=4)
-    )
-
-    assert calls == [
-        (
-            "Welche Kündigungsfrist gilt?",
-            {
-                "retrieve_k": 12,
-                "context_k": 4,
-                "history": history,
-                "search_mode": "corpus",
-                "access": access,
-            },
-        )
-    ]
-    assert result.answer == "Die Frist beträgt drei Monate [1]."
-    assert result.sources == (
-        BenchmarkSource(
-            number=1,
-            text="Die Kündigungsfrist beträgt drei Monate.",
-            document_id="CASE-001",
-            source_uri="gs://bucket/chunk.jsonl",
-            document_name="Mietvertrag",
-            page=4,
+    response = BenchmarkResponse(
+        answer="Die Frist beträgt drei Monate [1].",
+        sources=(
+            BenchmarkSource(
+                number=1,
+                text="Die Kündigungsfrist beträgt drei Monate.",
+                document_id="CASE-001",
+                source_uri="gs://bucket/chunk.jsonl",
+                document_name="Mietvertrag",
+                page=4,
+            ),
         ),
+        usage=BenchmarkUsage(tokens=37, cost_microunits=12),
     )
+    assert response.answer.endswith("[1].")
+    assert response.sources[0].document_id == "CASE-001"
+    assert response.usage == BenchmarkUsage(tokens=37, cost_microunits=12)
+    assert request(history=history).history == history
 
 
 @pytest.mark.parametrize("groups", [frozenset(), frozenset({"unknown"})])
-def test_local_adapter_fails_closed_without_valid_groups(groups: frozenset[str]) -> None:
-    calls = []
-    adapter = LocalRagAdapter(lambda *args, **kwargs: calls.append((args, kwargs)))
-
+def test_local_adapter_fails_closed_without_valid_groups(
+    groups: frozenset[str],
+) -> None:
     with pytest.raises(PermissionError, match="readable document groups"):
-        adapter.run(request(access=Access("evaluator", groups)))
-
-    assert calls == []
+        LocalRagAdapter().run(request(access=Access("evaluator", groups)))
 
 
-def test_local_adapter_sanitizes_provider_exception_without_logging() -> None:
-    adapter = LocalRagAdapter(
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("sensitive provider response")
-        )
-    )
+def test_local_adapter_fails_closed_before_unmetered_rag_call() -> None:
+    adapter = LocalRagAdapter()
 
-    with pytest.raises(BenchmarkAdapterError) as error:
+    with pytest.raises(AdapterNotSupportedError, match="hard per-call"):
         adapter.run(request())
+    assert getattr(adapter, "spec", None) is None
 
-    assert str(error.value) == "Local RAG benchmark request failed."
-    assert "sensitive provider response" not in str(error.value)
-    assert error.value.__cause__ is None
-    assert error.value.__suppress_context__
+
+@pytest.mark.parametrize(
+    ("tokens", "cost_microunits"),
+    [(-1, 0), (0, -1), (True, 0), (0, 1.5)],
+)
+def test_usage_rejects_unmeasured_or_invalid_values(
+    tokens: int, cost_microunits: int
+) -> None:
+    with pytest.raises(ValueError):
+        BenchmarkUsage(tokens=tokens, cost_microunits=cost_microunits)
 
 
 def test_langdock_adapter_fails_closed_without_using_credentials_or_network(
@@ -124,3 +97,4 @@ def test_langdock_adapter_fails_closed_without_using_credentials_or_network(
 
     assert "official" in str(error.value)
     assert "not-a-real-key" not in str(error.value)
+    assert getattr(LangdockAdapter(), "spec", None) is None
