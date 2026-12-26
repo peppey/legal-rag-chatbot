@@ -88,27 +88,61 @@ def fetch_contexts(
     ranker_model: str | None = None,
     *,
     groups: Collection[str],
+    benchmark_context: Any | None = None,
 ) -> list[Any]:
     """Return the top_k retrieved contexts from the files of the given groups, best first."""
-    client = client or rag_client()
-    file_ids = rag_file_ids(groups)
+    if benchmark_context is not None:
+        client = benchmark_context.rag_client
+    else:
+        client = client or rag_client()
+    file_ids = rag_file_ids(
+        groups,
+        client=client if benchmark_context is not None else None,
+        benchmark_context=benchmark_context,
+    )
     if not file_ids:
         # Without file ids Vertex would search the whole corpus.
         return []
 
-    response = client.rag.retrieve_contexts(
-        vertex_rag_store=genai_types.VertexRagStore(
-            rag_resources=[
-                genai_types.VertexRagStoreRagResource(
-                    rag_corpus=CORPUS_NAME,
-                    rag_file_ids=file_ids,
-                )
-            ],
-        ),
-        query=agentplatform.types.RagQuery(
-            text=question,
-            rag_retrieval_config=build_retrieval_config(top_k, ranker, ranker_model),
-        ),
+    def retrieve(timeout: float | None = None):
+        options = {}
+        if benchmark_context is not None:
+            options = {
+                "config": agentplatform.types.RetrieveContextsConfig(
+                    http_options=genai_types.HttpOptions(
+                        timeout=round(
+                            min(
+                                timeout or benchmark_context.sdk_timeout_seconds,
+                                benchmark_context.sdk_timeout_seconds,
+                            )
+                            * 1000
+                        ),
+                        retry_options=genai_types.HttpRetryOptions(attempts=1),
+                    )
+                ),
+            }
+        return client.rag.retrieve_contexts(
+            vertex_rag_store=genai_types.VertexRagStore(
+                rag_resources=[
+                    genai_types.VertexRagStoreRagResource(
+                        rag_corpus=CORPUS_NAME,
+                        rag_file_ids=file_ids,
+                    )
+                ],
+            ),
+            query=agentplatform.types.RagQuery(
+                text=question,
+                rag_retrieval_config=build_retrieval_config(
+                    top_k, ranker, ranker_model
+                ),
+            ),
+            **options,
+        )
+
+    response = (
+        benchmark_context.call("retrieval_ranker", retrieve)
+        if benchmark_context is not None
+        else retrieve()
     )
 
     if response.contexts is None:
@@ -149,13 +183,52 @@ def map_chunk_to_document(
 @lru_cache(maxsize=1)
 def _rag_file_index() -> dict[str, str]:
     """RagFile display name to file id. Cached, so restart after re-importing the corpus."""
-    files = rag_client().rag.list_files(name=CORPUS_NAME).rag_files or []
+    return _build_rag_file_index(rag_client())
+
+
+def _build_rag_file_index(
+    client: agentplatform.Client, benchmark_context: Any | None = None
+) -> dict[str, str]:
+    def list_files(timeout: float | None = None):
+        options = {}
+        if benchmark_context is not None:
+            options = {
+                "config": agentplatform.types.ListRagFilesConfig(
+                    http_options=genai_types.HttpOptions(
+                        timeout=round(
+                            min(
+                                timeout or benchmark_context.sdk_timeout_seconds,
+                                benchmark_context.sdk_timeout_seconds,
+                            )
+                            * 1000
+                        ),
+                        retry_options=genai_types.HttpRetryOptions(attempts=1),
+                    )
+                ),
+            }
+        return client.rag.list_files(name=CORPUS_NAME, **options)
+
+    response = (
+        benchmark_context.call("list_rag_files", list_files, measure_usage=False)
+        if benchmark_context is not None
+        else list_files()
+    )
+    files = response.rag_files or []
     return {file.display_name: file.name.rsplit("/", 1)[-1] for file in files}
 
 
-def rag_file_ids(groups: Collection[str]) -> list[str]:
+def rag_file_ids(
+    groups: Collection[str],
+    *,
+    client: agentplatform.Client | None = None,
+    benchmark_context: Any | None = None,
+) -> list[str]:
     """Ids of the RagFiles holding the chunks of the given groups."""
-    index = _rag_file_index()
+    index = (
+        _rag_file_index()
+        if client is None
+        else _build_rag_file_index(client, benchmark_context)
+    )
     names = [chunk_file_name(group) for group in GROUPS if group in groups]
     return [index[name] for name in names if name in index]
 

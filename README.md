@@ -152,7 +152,7 @@ The RAG corpus is built from the OCR text, so the retrieval and answer evaluatio
 
 ## Evaluation
 
-[retrieval_eval.json](data/evaluation/retrieval_eval.json) holds 77 questions in nine categories (for example legal assessment, calculations, deadlines, multi-case questions and questions that the corpus cannot answer). Each question lists the relevant documents with a relevance grade from 1 to 3 and a reference answer.
+[retrieval_eval.json](data/evaluation/retrieval_eval.json) holds 84 questions in ten categories (for example legal assessment, calculations, deadlines, multi-case questions and questions that the corpus cannot answer). Each question lists the relevant documents with a relevance grade from 1 to 3 and a reference answer. It is a public development/validation set, not an independent final test.
 
 **Retrieval** (Recall, Precision, Hit rate, MRR, nDCG at several cutoffs; chunks are mapped back to documents):
 
@@ -173,6 +173,40 @@ uv run python -m legal_rag_chatbot.scripts.evaluate_answers --calibration data/e
 In `rerank` mode, answer evaluations pass the retrieved excerpts to the judge and include them in the report so grounding and citation decisions can be audited. The `grounded` mode currently returns no source metadata to the evaluator, so grounding and citation accuracy are marked as not assessable there. The small, manually labeled calibration set checks judge agreement on supported, incomplete, unsupported and abstained answers; it is a consistency check, not a substitute for legal review.
 
 Both evaluation scripts accept `--limit N` for a quick run, `--workers` and `--output` for the report path (default: `data/evaluation/results/`). The relevance labels belong to specific document contents. If you change the documents substantially, review the labels and re-import the corpus before comparing results with older reports.
+
+### Independent comparison protocol
+
+Use the public development set to calibrate the judge and tune both systems with equal budgets. Independent authors and reviewers must prepare the final hold-out privately; do not put it, its labels, questions, answers or reports in this repository, CI, logs or shared artifacts. The older evaluation scripts above print and store question-level results and are not suitable for private hold-out runs.
+
+Before any final run, freeze the corpus, prompt versions, configuration, judge and analysis plan. Confirm identical synthetic documents, access rights, questions and fixed conversation histories for both systems. Document model, region, retrieval and budget settings and any provider differences that cannot be controlled. Uploading documents to an external service is a separate manual step requiring explicit authorization; do not upload the hold-out dataset or labels. Answering a private question with an external provider necessarily discloses that question and history to it; do not run without explicit authorization for that disclosure, provider and judge calls, and costs.
+
+Judge randomized, anonymized answers with the same criteria and normalized source format, and keep the provider mapping separately and privately. Report unavailable citations and internal retrieval rankings as unavailable, not zero; a separate knowledge search is not the agent's internal retrieval. Report denominators, paired uncertainty and missing results, and have a human legally review the findings. Never tune prompts after viewing the final hold-out.
+
+A real Langdock comparison additionally requires access to the current official Agent API and Knowledge Folder API specifications, an authorized agent and knowledge folder configured for the same corpus and permissions, credentials supplied outside the repository, and verification of provider-side model settings, billing and rate limits. The published corpus hash alone cannot verify what has actually been indexed remotely.
+
+The experimental `legal_rag_chatbot.evaluation.benchmark_runner` supports `--dry-run` and an offline `--mock-demo`. The real-provider path is only callable through `main(..., provider_factory=...)` with an explicitly injected factory; the standalone command intentionally has no live factory and fails closed before client construction. An injected CLI factory must receive the separate data-disclosure, corpus, role, model, dedicated-scope, spend-limit and judge consent flags. The manifest is a JSON object with `confirmed: true`, a lowercase SHA-256 `corpus_sha256`, and `groups` matching the selected roles. This is a human attestation, not proof of the contents of either remote index. Run `python -m legal_rag_chatbot.evaluation.benchmark_runner --help` for the arguments.
+
+The factory creates the existing `LocalRagAdapter` and `LangdockAdapter` with injected SDK/HTTP clients and an independently injected judge in `offline_test_mode`; all injected components must explicitly identify themselves as offline. Benchmark-only Vertex call context passes through route, rewrite, RAG file listing/retrieval/ranking and answer generation; it reserves budgets before attempts, disables automatic SDK retries, applies bounded timeouts/output-token caps, and records usage metadata or N/A. Production chat calls without this context retain their existing client configuration. Retrieval/ranker usage may be unavailable; reports preserve it as null with a denominator, and costs are conservative reservations rather than provider billing records. Failed-call reports include declared maximum budget ceilings separately as upper bounds, not measured consumption. The factory currently refuses live construction before creating clients because external hard spend caps cannot be independently verified by this code.
+
+Vertex token totals use the reported total token count, not a sum that omits thinking or tool-use tokens. Failed or unmeasured attempts make the total N/A; separately reported observed tokens are only a partial sum. Preflight includes the configured per-call judge token reservation, which is an estimate, not a provider-enforced limit. The current answer-evaluation judge does not expose usage, so its reported measured tokens are N/A. Checkpoints created with the earlier usage schema cannot be resumed because their token totals may be incomplete.
+
+An offline synthetic demonstration can run both mock providers and a mock judge:
+
+```bash
+python -m legal_rag_chatbot.evaluation.benchmark_runner \
+  --dataset data/evaluation/retrieval_eval.json \
+  --corpus-manifest /outside/repo/corpus-manifest.json \
+  --output /outside/repo \
+  --role a --phase dev --seed 7 \
+  --repetitions 1 --max-questions 84 --max-calls 168 \
+  --max-tokens 16800 --max-cost-microunits 1680 --mock-demo
+```
+
+The demo creates only synthetic answers and requires `/outside/repo/corpus-manifest.json` to contain `confirmed: true`, a corpus SHA-256 and the `groups` for the selected role. It writes an owner-only report, private mapping and checkpoint outside the repository; it never sends the dataset reference answers or relevance labels to an answer provider.
+
+The Langdock adapter is live-gated and is not enabled in the standalone CLI. It uses the public Agent API chat endpoint documented by Langdock: `POST https://api.langdock.com/agent/v1/chat/completions`, with `agentId`, `messages`, `stream=false` and `maxSteps`. Credentials come only from `LANGDOCK_API_KEY` and `LANGDOCK_AGENT_ID`; an injected run additionally requires a conservative per-call estimate and a matching `ProviderSpec`. Usage is accepted only from the documented `x-usage-input-tokens` and `x-usage-output-tokens` response headers; missing headers leave usage unavailable and make the benchmark runner stop rather than treating it as zero. Internal source citations and retrieval rankings are marked unavailable unless a verified response schema provides them. Knowledge-folder search is a separate adapter and is never mixed with agent retrieval results.
+
+`--live-gate` without all explicit approvals and an injected factory fails before constructing a client. Even with the instrumentation, actual costs are estimates and the agent-platform ranker may not expose separate token usage. A real comparison still requires independently verified identical remote corpus/access bindings, confirmed provider-side hard spend caps (the environment confirmation variables are operator attestations, not proof), dedicated credentials/scopes, configured models/agents and explicit authorization for question disclosure and judge/provider costs. The adapters and entire CLI pipeline are tested with injected fake clients and synthetic data only.
 
 ### Prompt injection
 
