@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "demo": "vite --config vite.demo.config.ts",
+    "test:demo": "node tests/demo.mjs",
     "build": "tsc -b && vite build",
     "preview": "vite preview"
   },
