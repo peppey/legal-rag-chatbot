@@ -10,6 +10,19 @@ The backend retrieves only documents allowed for the user's role, reranks releva
 
 This is a **synthetic offline mock demonstration**, not a real retrieval result or model answer. The question, document, response, and citation were created for this screenshot.
 
+## Interactive offline demo
+
+With Node.js 18+, install the existing frontend dependencies once (`cd frontend && npm ci`). Then, from the repository root, run:
+
+```bash
+cd frontend
+npm run demo
+```
+
+Open `http://127.0.0.1:5175/` if it does not open automatically. The server binds to loopback only. Three fictional text documents are preloaded: select an example question, send it, and click `[1]` or the source card to see the matching local text. The demo has only exact prepared answers (ignoring capitalization and surrounding whitespace); other questions or missing documents receive a fallback. Uploads are disabled. It performs no retrieval or LLM calls and is not legal advice. No backend, cloud credentials, or network access are needed after installation.
+
+For the focused offline browser checks, run `npm run test:demo` from `frontend/`; this requires Node.js 22+ and locally installed Chromium (`CHROMIUM_PATH` can override its path). The separate screenshot capture below retains its own prerequisites and configuration.
+
 ## Run locally
 
 For the React frontend, install Node.js 18 or newer. To run the backend against Google Cloud, also install Python 3.10 or newer, [uv](https://docs.astral.sh/uv/), and configure a Google Cloud project with Vertex AI and Cloud Storage enabled.

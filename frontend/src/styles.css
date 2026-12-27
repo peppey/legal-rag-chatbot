@@ -1138,3 +1138,27 @@ button.citation:hover {
     font-size: 13px;
   }
 }
+.demo-examples {
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+
+.demo-examples p {
+  margin: 0 0 6px;
+}
+
+.demo-examples button {
+  margin: 0 6px 6px 0;
+  padding: 5px 8px;
+  cursor: pointer;
+}
+
+.demo-document {
+  padding: 20px;
+  overflow: auto;
+}
+
+.demo-document pre {
+  white-space: pre-wrap;
+  font: inherit;
+}

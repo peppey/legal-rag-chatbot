@@ -120,12 +120,18 @@ const formatSize = (bytes: number) => {
 
 export default function App({
   userEmail,
-  onSignOut
+  onSignOut,
+  demo
 }: {
   userEmail?: string;
   onSignOut?: () => void;
+  demo?: {
+    documents: DocumentItem[];
+    texts: Record<string, string>;
+    questions: string[];
+  };
 }) {
-  const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [documents, setDocuments] = useState<DocumentItem[]>(() => demo?.documents ?? []);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [selectedDocumentId, setSelectedDocumentId] = useState<string | null>(
     null
@@ -239,6 +245,7 @@ export default function App({
           .join(", ")}. Erlaubt sind PDF, DOCX und TXT.`
       ),
     noClick: true,
+    noDrag: Boolean(demo),
     multiple: true,
     accept: {
       "application/pdf": [".pdf"],
@@ -251,7 +258,7 @@ export default function App({
   function removeDocument(id: string) {
     const documentToRemove = documents.find((doc) => doc.id === id);
 
-    if (documentToRemove?.fileUrl.startsWith("blob:")) {
+    if (documentToRemove?.fileUrl.startsWith("blob:") && !demo?.texts[id]) {
       URL.revokeObjectURL(documentToRemove.fileUrl);
     }
 
@@ -267,14 +274,17 @@ export default function App({
 
   function openSource(source: Source) {
     if (!documents.some((doc) => doc.id === source.documentId)) {
-      const corpusDocument: DocumentItem = {
-        id: source.documentId,
-        name: `${source.documentName}.pdf`,
-        type: "application/pdf",
-        size: 0,
-        uploadedAt: new Date().toISOString(),
-        fileUrl: `/api/documents/${source.documentId}/file`
-      };
+      const corpusDocument: DocumentItem | undefined = demo
+        ? demo.documents.find((doc) => doc.id === source.documentId)
+        : {
+            id: source.documentId,
+            name: `${source.documentName}.pdf`,
+            type: "application/pdf",
+            size: 0,
+            uploadedAt: new Date().toISOString(),
+            fileUrl: `/api/documents/${source.documentId}/file`
+          };
+      if (!corpusDocument) return;
       setDocuments((current) => [corpusDocument, ...current]);
     }
     setSelectedDocumentId(source.documentId);
@@ -412,12 +422,14 @@ export default function App({
               </button>
             </div>
 
-            <button className="upload-zone" onClick={open}>
-              <span className="upload-icon"><FileUp size={21} /></span>
-              <strong>Dokumente hinzufügen</strong>
-              <span>Drag & Drop oder Datei auswählen</span>
-              <small>PDF · DOCX · TXT</small>
-            </button>
+            {!demo && (
+              <button className="upload-zone" onClick={open}>
+                <span className="upload-icon"><FileUp size={21} /></span>
+                <strong>Dokumente hinzufügen</strong>
+                <span>Drag & Drop oder Datei auswählen</span>
+                <small>PDF · DOCX · TXT</small>
+              </button>
+            )}
 
             {isUploading && (
               <div className="upload-status">
@@ -565,6 +577,16 @@ export default function App({
           )}
 
           <div className="composer-wrap">
+            {demo && (
+              <div className="demo-examples">
+                <p>Synthetische Mock-Demo: keine echte Suche, kein LLM, keine Rechtsberatung. Nur die Beispiel-Fragen haben vorbereitete Antworten.</p>
+                {demo.questions.map((example) => (
+                  <button type="button" key={example} onClick={() => setQuestion(example)}>
+                    {example}
+                  </button>
+                ))}
+              </div>
+            )}
             <form
               className="composer"
               onSubmit={(event) => {
@@ -587,7 +609,7 @@ export default function App({
               <div className="composer-bottom">
                 <span>Enter zum Senden · Shift + Enter für neue Zeile</span>
                 <div className="composer-actions">
-                  <button
+                  {!demo && <button
                     type="button"
                     className={`toggle-button ${thinking ? "on" : ""}`}
                     aria-pressed={thinking}
@@ -599,7 +621,7 @@ export default function App({
                   >
                     <Brain size={14} />
                     Nachdenken
-                  </button>
+                  </button>}
                   {isAsking ? (
                     <button
                       type="button"
@@ -642,7 +664,12 @@ export default function App({
                   <span title={selectedDocument.name}>{selectedDocument.name}</span>
                 </div>
 
-                {selectedDocument.name.toLowerCase().endsWith(".pdf") ? (
+                {demo?.texts[selectedDocument.id] ? (
+                  <div className="demo-document">
+                    <pre>{demo.texts[selectedDocument.id]}</pre>
+                    <a href={selectedDocument.fileUrl} target="_blank" rel="noreferrer">Datei separat öffnen</a>
+                  </div>
+                ) : selectedDocument.name.toLowerCase().endsWith(".pdf") ? (
                   <div className="pdf-stage">
                     <Document
                       file={selectedPdf}
