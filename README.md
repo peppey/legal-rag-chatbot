@@ -39,4 +39,4 @@ Role-based access limits retrieval to document groups `A`, `B`, and `Geteilt`. T
 ## More
 
 - [Technical guide](docs/technical-guide.md): corpus and architecture details, cloud setup, OCR, authentication, uploads, evaluation, prompt versions, and deployment notes.
-- [Offline screenshot capture](docs/capture_synthetic_screenshot.mjs): from the repository root, run `cd frontend && npm ci && cd .. && node docs/capture_synthetic_screenshot.mjs` to reproduce the screenshot in Chromium. The isolated fixture blocks external browser requests and writes `docs/assets/synthetic-offline-demo.png`.
+- [Offline screenshot capture](docs/capture_synthetic_screenshot.mjs): requires Node.js 22 or newer (the capture script uses the built-in WebSocket API) and a locally installed Chromium executable (`chromium` by default). From the repository root, run `cd frontend && npm ci && cd .. && node docs/capture_synthetic_screenshot.mjs`. For a custom Chromium path, use `CHROMIUM_PATH=/path/to/chromium node docs/capture_synthetic_screenshot.mjs`. The isolated fixture blocks external browser requests and writes `docs/assets/synthetic-offline-demo.png`.
